@@ -133,3 +133,16 @@ class ProfileSection:
     period_min: int
     period_avg: int
     period_max: int
+
+
+@dataclass
+class JointInfo:
+    """<KJ#> (CanBench): one joint. Angles in joint degrees."""
+    n: int
+    label: str              # "J2 RS00 XTC1#2", "J1 off", "J4 EL05 sim"
+    state: int              # 0 off, 1 no reply, 2 ready, 3 enabled, 4 fault, 5 bad config
+    pos: float
+    vmin: float
+    vmax: float
+    home: float
+    goal: float

@@ -2,6 +2,38 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.16.0] - 2026-11-28
+
+### Added
+- **CanBench** (CAN joints on the T4CONX6, firmware 0.1.0): `profiles/canbench.py`, detected by
+  its `joint.*` keys and checked before T4-IMU. Telemetry groups for joint angle, setpoint, speed,
+  torque, temperature, state and faults, bus counters and loop diagnostics. Dashboard panels and
+  plots. Streams at 20 Hz on connect.
+- **Joints tab** (`joints_page.py`) for any robot that answers `<KJ>`. Each joint gets a torque
+  switch, a target slider over its endpoints, the measured angle, torque and temperature, and Zero.
+  The tab also has Enable all, Disable all, E-STOP, Clear faults, Home and Scan buses. Commands run
+  off the render thread, so a robot that doesn't answer can't freeze the window.
+- `RobotClient` joint calls: `joints()`, `joint(n)`, `joint_targets()`, `joint_enable()`,
+  `joint_disable()`, `joint_estop()`, `joint_zero()`; `models.JointInfo`.
+- `joint_link.JointLink`: the connected robot's joints, shared by the Joints tab and the web
+  bridge. It keeps state from telemetry and sends targets at most 25 times a second from a worker
+  thread (the latest wins). While a joint is enabled it sends the last pose again every 0.2 s:
+  the robot holds where it has got to when targets stop for 0.5 s, which would otherwise stop a
+  long move partway once the slider stops. Enable drops the old pose, so it can't move a joint
+  that was just switched on.
+- **Web bridge** (`webbridge.py`; `py app.py --bridge [PORT]`, or headless `bridge.py`). It runs
+  on 127.0.0.1:8765 and serves the robot-lamp configurator (or `--page`) at `/` and a test page
+  (`web/bridge.html`) at `/test`. The API is `/api/state`, `targets`, `enable`, `disable`, `estop`,
+  `zero` and `action`. Requests from other web origins get 403 unless allowed with `--allow-origin`.
+- `sim_canbench.SimCanBench`: a pretend CanBench (six simulated joints) that answers the
+  firmware's protocol, reading its keys from `../CanBench/src/ConfigParams.def`. `bridge.py --sim`.
+
+### Tests
+- `test_canbench`: detection order, the joint table, enable, clamp and move, targets ignored while
+  disabled, the "why" of a refused enable, zero, telemetry decoding, actions, JointLink snapshot and
+  coalescing, the keep-alive finishing a long move, enable dropping the old pose, and the bridge
+  (state, targets, e-stop, other origins refused, the test page).
+
 ## [0.15.2] - 2026-11-01
 
 ### Fixed

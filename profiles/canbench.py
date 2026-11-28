@@ -1,0 +1,72 @@
+"""CanBench profile: the CAN joint controller (robot lamp, T4CONX6 board).
+
+See D:\\OneDrive\\Projects\\Electronics\\Software\\CanBench\\src\\CommandProtocol.hpp for the
+firmware side of this telemetry layout, and docs/PROTOCOL.md there for the <KJ...> joint set
+that the Joints tab (joints_page.py) and the web bridge (webbridge.py) use.
+"""
+from __future__ import annotations
+
+NAME = "CanBench"
+
+# joint.j1.* .. joint.j6.* exist only in CanBench's ConfigParams.def. (Its loop settings are
+# loop.*, not ctrl.*, because T4-IMU is detected by "ctrl".) CanBench is first in profiles.ALL.
+SIGNATURE_PREFIXES = {"joint"}
+
+SCALE: dict[str, int] = {}          # the firmware sends every key's scale in <KN>
+
+JOINTS = 6
+_J = range(1, JOINTS + 1)
+
+TELEMETRY_GROUPS: list[tuple[str, int, list[str]]] = [
+    ("pos",      0x01, [f"p{j}" for j in _J]),              # joint angle, deg
+    ("setpoint", 0x02, [f"s{j}" for j in _J]),              # after the motion limiter, deg
+    ("vel",      0x04, [f"v{j}" for j in _J]),              # deg/s
+    ("torque",   0x08, [f"t{j}" for j in _J]),              # N.m at the motor
+    ("temp",     0x10, [f"c{j}" for j in _J]),              # deg C (nan = not reported)
+    ("state",    0x20, [f"st{j}" for j in _J] + [f"f{j}" for j in _J]),
+    ("bus",      0x40, ["rx1", "tx1", "err1", "rx2", "tx2", "err2"]),
+    ("diag",     0x80, ["tickHz", "hostAgeMs", "unclaimed"]),
+]
+TELEMETRY_MASK_IMPLEMENTED = 0xFF
+
+MODE_NAMES: dict[int, str] = {0: "IDLE", 1: "ENABLED", 2: "LIVE", 3: "FAULT"}
+
+# Joint states (Joints::State), for the Joints tab
+JOINT_STATES: dict[int, tuple[str, tuple[int, int, int]]] = {
+    0: ("off", (130, 130, 130)),
+    1: ("no reply", (230, 170, 80)),
+    2: ("ready", (150, 200, 255)),
+    3: ("ENABLED", (120, 220, 120)),
+    4: ("FAULT", (240, 90, 90)),
+    5: ("bad config", (240, 90, 90)),
+}
+
+DASHBOARD = {
+    "state_labels": {
+        0: ("IDLE - torque off", (170, 170, 170)),
+        1: ("ENABLED - holding", (120, 220, 120)),
+        2: ("LIVE - following the host", (120, 200, 255)),
+        3: ("FAULT - clear it to re-enable", (240, 90, 90)),
+    },
+    "panels": [
+        ("Joint angle (deg)", [(f"p{j}", f"J{j}", "{:8.1f}") for j in _J]),
+        ("Setpoint (deg)", [(f"s{j}", f"J{j}", "{:8.1f}") for j in _J]),
+        ("Torque (N.m)", [(f"t{j}", f"J{j}", "{:+7.2f}") for j in _J]),
+        ("Temperature (C)", [(f"c{j}", f"J{j}", "{:6.1f}") for j in _J]),
+        ("CAN XTC1", [("rx1", "rx frames/s", "{:6.0f}"), ("tx1", "tx frames/s", "{:6.0f}"),
+                      ("err1", "error count", "{:4.0f}")]),
+        ("CAN XTC2", [("rx2", "rx frames/s", "{:6.0f}"), ("tx2", "tx frames/s", "{:6.0f}"),
+                      ("err2", "error count", "{:4.0f}")]),
+        ("Loop", [("tickHz", "control Hz", "{:6.0f}"), ("hostAgeMs", "host target age ms", "{:7.0f}"),
+                  ("unclaimed", "unclaimed frames", "{:7.0f}")]),
+    ],
+    "plots": [
+        ("Joint angles", "deg", [(f"p{j}", f"J{j}") for j in _J]),
+        ("Torque", "N.m", [(f"t{j}", f"J{j}") for j in _J]),
+    ],
+}
+
+DASHBOARD_CONTROLS: list[str] = ["enable", "disable", "estop", "clear", "home", "scan"]
+
+# Start streaming on connect (app 0.16.0): the Joints tab needs live positions.
+AUTO_STREAM = (20, 0xFF)

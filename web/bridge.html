@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CanBench joints</title>
+<style>
+:root { --bg:#f3f4f6; --panel:#fff; --fg:#1b1f24; --muted:#5d6672; --line:#d6dbe1; --accent:#2b62c4;
+        --ok:#2c8a55; --warn:#b97c08; --bad:#c33a2e; }
+@media (prefers-color-scheme: dark) { :root { --bg:#111418; --panel:#181c22; --fg:#e4e8ee; --muted:#94a0ae;
+        --line:#2a313b; --accent:#6f9ff0; --ok:#4cc38a; --warn:#e6b23e; --bad:#ff6f62; } }
+body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.45 "Segoe UI", system-ui, sans-serif; }
+main { max-width:900px; margin:24px auto; padding:0 16px; }
+h1 { font-size:20px; margin:0 0 4px; }
+.sub { color:var(--muted); margin:0 0 16px; }
+.bar { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:14px; }
+button { font:inherit; padding:7px 14px; border-radius:6px; border:1px solid var(--line); background:var(--panel);
+         color:var(--fg); cursor:pointer; }
+button:hover { border-color:var(--accent); }
+button.stop { background:var(--bad); border-color:var(--bad); color:#fff; font-weight:600; }
+.status { margin-left:auto; color:var(--muted); }
+.card { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px 14px; }
+.row { display:grid; grid-template-columns: 170px 90px 1fr 80px 80px; gap:10px; align-items:center;
+       padding:8px 0; border-bottom:1px solid var(--line); }
+.row:last-child { border-bottom:0; }
+.lbl { font-weight:600; }
+.st { font-size:12px; }
+.st.enabled { color:var(--ok); font-weight:600; } .st.fault, .st.bad { color:var(--bad); font-weight:600; }
+.st.noreply { color:var(--warn); }
+input[type=range] { width:100%; }
+.num { font-variant-numeric: tabular-nums; text-align:right; }
+.muted { color:var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <h1>CanBench joints</h1>
+  <p class="sub">Test page of the web bridge. Sliders send joint targets (degrees) to enabled joints; the robot
+    clamps them to its endpoints and limits speed. Disabled joints' sliders follow the real joint.</p>
+  <div class="bar">
+    <button id="en">Enable all</button>
+    <button id="dis">Disable all</button>
+    <button id="home">Home</button>
+    <button class="stop" id="stop">E-STOP</button>
+    <span class="status" id="status">connecting…</span>
+  </div>
+  <div class="card" id="joints"></div>
+  <p class="muted" id="msg"></p>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let joints = [], dragging = -1, built = false;
+async function api(path, body) {
+  const r = await fetch(path, body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+function build() {
+  $('joints').innerHTML = joints.map(j => `
+    <div class="row">
+      <span class="lbl">${j.label}</span>
+      <span class="st" id="st${j.n}"></span>
+      <input type="range" id="r${j.n}" min="${j.min}" max="${j.max}" step="0.5" value="${j.pos}" aria-label="${j.label} target">
+      <span class="num" id="g${j.n}"></span>
+      <span class="num" id="p${j.n}"></span>
+    </div>`).join('');
+  for (const j of joints) {
+    const r = $('r' + j.n);
+    r.addEventListener('pointerdown', () => dragging = j.n);
+    r.addEventListener('pointerup', () => dragging = -1);
+    r.addEventListener('input', () => {
+      const deg = joints.map(k => k.n === j.n ? +r.value : null);
+      $('g' + j.n).textContent = (+r.value).toFixed(1) + '°';
+      api('/api/targets', { deg }).catch(e => $('msg').textContent = e.message);
+    });
+  }
+  built = true;
+}
+async function poll() {
+  try {
+    const s = await api('/api/state');
+    $('status').textContent = s.connected ? `${s.count} joints · ${s.modeName}` : 'robot not connected';
+    const shape = s.joints.map(j => `${j.n}${j.label}${j.min}${j.max}`).join('|');
+    if (!built || shape !== joints.map(j => `${j.n}${j.label}${j.min}${j.max}`).join('|')) { joints = s.joints; build(); }
+    joints = s.joints;
+    for (const j of joints) {
+      const st = $('st' + j.n), r = $('r' + j.n);
+      st.textContent = j.stateName; st.className = 'st ' + j.stateName.replace(/\s/g, '').replace('badconfig', 'bad');
+      $('p' + j.n).textContent = j.pos.toFixed(1) + '°';
+      if (!j.enabled && dragging !== j.n) { r.value = j.pos; $('g' + j.n).textContent = ''; }
+      r.disabled = j.state === 0 || j.state === 5;
+    }
+  } catch (e) { $('status').textContent = 'bridge: ' + e.message; }
+  setTimeout(poll, 100);
+}
+$('en').onclick = () => api('/api/enable', { mask: 63 }).then(r => $('msg').textContent = r.msg || '').catch(e => $('msg').textContent = e.message);
+$('dis').onclick = () => api('/api/disable', { mask: 63 }).catch(e => $('msg').textContent = e.message);
+$('home').onclick = () => api('/api/action', { command: 'home' }).then(r => $('msg').textContent = r.msg || '').catch(e => $('msg').textContent = e.message);
+$('stop').onclick = () => api('/api/estop', {}).catch(e => $('msg').textContent = e.message);
+document.addEventListener('keydown', e => { if (e.key === 'Escape') api('/api/estop', {}); });
+poll();
+</script>
+</body>
+</html>

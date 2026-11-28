@@ -22,6 +22,13 @@ Orchestron 2.34+) also gets a "Loop profiler" table, polled while it is open.
 With --terminal, a Terminal tab shows the robot's console output (the text on the USB port
 that isn't a <K...> frame): boot messages after a Reboot, warnings, errors. terminal_page.py.
 
+A robot with joints (<KJ>, CanBench) gets a Joints tab: torque on/off, a target slider per joint,
+zero, e-stop (joints_page.py over joint_link.JointLink). With --bridge, a local web server
+(webbridge.py) lets a browser page - the robot-lamp configurator - drive the same joints:
+
+    py app.py --bridge                       # http://127.0.0.1:8765/
+    py app.py --bridge --page path/to/configurator.html
+
 Threading model: all droid I/O runs on a single background worker thread fed
 by a job queue; the render loop polls shared state, rebuilds the page when
 needed, and flushes debounced edits. Widget *creation* happens only on the
@@ -43,10 +50,12 @@ sys.path.insert(0, str(Path(__file__).parent))
 import dearpygui.dearpygui as dpg                                        # noqa: E402
 
 import events_page                                                      # noqa: E402
+import joints_page                                                      # noqa: E402
 import pages as pages_mod                                                # noqa: E402
 import profiles                                                          # noqa: E402
 import terminal_page                                                     # noqa: E402
 from client import RobotClient                                           # noqa: E402
+from joint_link import JointLink                                         # noqa: E402
 from models import TelemetryFrame, TextInfo, scale_for_key               # noqa: E402
 from protocol import ProtocolError                                       # noqa: E402
 from transport import (HM10_DEFAULT_NAME, BleTransport,                   # noqa: E402
@@ -122,6 +131,9 @@ state = AppState()
 bot: RobotClient | None = None
 io_q: "queue.Queue" = queue.Queue()
 io_running = True
+# The connected robot's joints (CanBench); shared by the Joints tab and the web bridge
+LINK = JointLink()
+BRIDGE = None            # webbridge.WebBridge with --bridge
 
 
 def set_status(msg: str) -> None:
@@ -206,6 +218,7 @@ def implemented_mask() -> int:
 
 
 def on_telemetry(fr: TelemetryFrame) -> None:
+    LINK.on_telemetry(fr)
     with state.lock:
         state.telemetry = fr
         state.last_telemetry = time.time()
@@ -238,6 +251,7 @@ def _force_disconnect(status: str) -> None:
     """
     global bot
     b, bot = bot, None
+    LINK.detach()
     if b is not None:
         try:
             b.set_telemetry_handler(None)
@@ -464,6 +478,8 @@ def _connect(transport) -> None:
             prof = b.profiler()      # None on firmware without <KQ>
         except ProtocolError:
             prof = None
+        # Joints (<KJ>): only asked of a profile that has them, so other robots connect as before
+        has_joints = hasattr(profiles.active, "JOINTS") and LINK.attach(b)
     except Exception:
         # Never leave an opened-but-unusable transport behind: it holds the
         # COM port and blocks the next connect attempt.
@@ -500,8 +516,12 @@ def _connect(transport) -> None:
         state.desc_fetching = False
         state.desc_new = set()
     events_page.on_connect(b, fw, profiles.active.NAME)
+    auto = getattr(profiles.active, "AUTO_STREAM", None)    # (Hz, mask): CanBench's Joints tab
+    if auto:
+        b.stream(*auto)
     set_status(f"Connected - {profiles.active.NAME}, fw {fw // 10000}.{(fw // 100) % 100}.{fw % 100}, "
-               f"{len(params)} params")
+               f"{len(params)} params" + (f", {LINK.snapshot()['count']} joints" if has_joints else "")
+               + (f", telemetry {auto[0]} Hz" if auto else ""))
 
 
 def job_disconnect() -> None:
@@ -1332,6 +1352,10 @@ def build_layout() -> None:
             with dpg.tab(label="Events"):
                 events_page.build()
 
+            # Robots with joints (CanBench): shown while one is connected (main loop)
+            with dpg.tab(label="Joints", tag="tab_joints", show=False):
+                joints_page.build()
+
             if TERMINAL:
                 with dpg.tab(label="Terminal"):
                     terminal_page.build()
@@ -1347,16 +1371,38 @@ def build_layout() -> None:
                            callback=lambda: dpg.configure_item("reboot_modal", show=False))
 
 
+def _bridge_text() -> str:
+    if BRIDGE is None:
+        return "Web bridge off (start the app with --bridge to drive these joints from the configurator)"
+    return f"Web bridge: {BRIDGE.url}  (page: {BRIDGE.page or 'test page'}; {BRIDGE.requests} requests)"
+
+
 def main(argv: list[str] | None = None) -> int:
-    global io_running, TERMINAL
+    global io_running, TERMINAL, BRIDGE
     ap = argparse.ArgumentParser(description="Droid Config: settings, telemetry, actions and "
-                                             "events.ini for Orchestron, RX-80B and T4-IMU")
+                                             "events.ini for Orchestron, RX-80B, T4-IMU and CanBench")
     ap.add_argument("--terminal", action="store_true",
                     help="add a Terminal tab showing what the robot prints on its console")
-    TERMINAL = ap.parse_args(argv).terminal
+    ap.add_argument("--bridge", nargs="?", const=8765, type=int, metavar="PORT",
+                    help="serve a local web page that drives the connected robot's joints "
+                         "(default port 8765, 127.0.0.1 only)")
+    ap.add_argument("--page", type=Path, help="with --bridge: the page to serve at / "
+                    "(default: the robot-lamp configurator if found, else the built-in test page)")
+    ap.add_argument("--allow-origin", action="append", default=[],
+                    help="with --bridge: also accept API calls from this web origin")
+    args = ap.parse_args(argv)
+    TERMINAL = args.terminal
     events_page.init(io_put=io_q.put, get_bot=lambda: bot if link_is_up() else None,
                      set_status=set_status, param_keys=lambda: [p.key for p in state.params],
                      on_saved=job_refresh_actions)   # rules name the sequences the Actions tab lists
+    joints_page.init(LINK, bridge_text=_bridge_text)
+    if args.bridge:
+        from bridge import DEFAULT_PAGE
+        from webbridge import WebBridge
+        page = args.page or (DEFAULT_PAGE if DEFAULT_PAGE.exists() else None)
+        BRIDGE = WebBridge(LINK, port=args.bridge, page=page, allow_origins=args.allow_origin,
+                           version=__version__)
+        BRIDGE.start()
     dpg.create_context()
     build_layout()
     dpg.create_viewport(title=f"Droid Config v{__version__}", width=1100, height=760)
@@ -1463,12 +1509,22 @@ def main(argv: list[str] | None = None) -> int:
         update_plots()
 
         events_page.update()
+        dpg.configure_item("tab_joints", show=connected and LINK.attached)
+        joints_page.update()
         if TERMINAL:
             terminal_page.update()
         flush_dirty()
         dpg.render_dearpygui_frame()
 
     io_running = False
+    if BRIDGE is not None:
+        BRIDGE.stop()
+    if bot is not None and LINK.attached:
+        try:
+            LINK.disable()       # closing the app leaves the robot limp, not holding a pose
+        except Exception:  # noqa: BLE001
+            pass
+    LINK.close()
     if bot is not None:
         try:
             bot.stream(0)

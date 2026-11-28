@@ -1,0 +1,182 @@
+"""Web bridge: lets a browser page drive a connected CanBench's joints.
+
+A small HTTP server on 127.0.0.1 (never the network) that
+  - serves a page at /: the robot-lamp configurator (--page), or the built-in web/bridge.html
+    test page with six sliders when no page is given,
+  - answers a JSON API that the page calls:
+        GET  /api/state                      -> JointLink.snapshot() (+ "bridge" info)
+        POST /api/targets {"deg": [a,...,f]}  -> goals in joint degrees, null = leave that joint
+        POST /api/enable  {"mask": 63}        -> {"ok", "msg"}
+        POST /api/disable {"mask": 63}
+        POST /api/estop
+        POST /api/zero    {"joint": 2}
+        POST /api/action  {"command": "home"}
+Serving the page from here keeps page and API on one origin, so no browser rule (mixed content,
+CORS, private-network access) is in the way.
+
+Other origins: refused (403) unless listed with --allow-origin. A web page you happen to have
+open can otherwise send a "simple" POST to localhost without asking; the Origin check stops that.
+
+Used by `py app.py --bridge` (inside the GUI, sharing its connection) and `py bridge.py`
+(headless, or --sim for a pretend robot).
+"""
+from __future__ import annotations
+
+import json
+import threading
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from joint_link import JointLink
+from protocol import ProtocolError
+
+DEFAULT_PORT = 8765
+BUILTIN_PAGE = Path(__file__).resolve().parent / "web" / "bridge.html"
+
+
+class WebBridge:
+    def __init__(self, link: JointLink, port: int = DEFAULT_PORT, page: Path | None = None,
+                 allow_origins: list[str] | None = None, version: str = "") -> None:
+        self.link = link
+        self.port = port
+        self.page = page
+        self.version = version
+        self.allow = {o.rstrip("/") for o in (allow_origins or [])}
+        self.allow |= {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
+        self.requests = 0
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/"
+
+    def start(self) -> None:
+        bridge = self
+
+        class Handler(_Handler):
+            pass
+        Handler.bridge = bridge
+        self._server = ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
+        self._server.daemon_threads = True
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True, name="webbridge")
+        self._thread.start()
+
+    def stop(self) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+
+
+class _Handler(BaseHTTPRequestHandler):
+    bridge: WebBridge
+    server_version = "CanBenchBridge/1"
+
+    def log_message(self, fmt: str, *args) -> None:   # quiet: the GUI owns the console
+        pass
+
+    # -- helpers --------------------------------------------------------------- #
+    def _origin_ok(self) -> bool:
+        origin = self.headers.get("Origin")
+        return origin is None or origin.rstrip("/") in self.bridge.allow
+
+    def _cors(self) -> None:
+        origin = self.headers.get("Origin")
+        if origin and origin.rstrip("/") in self.bridge.allow:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+
+    def _send(self, code: int, body: bytes, ctype: str) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self._cors()
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, code: int, obj) -> None:
+        self._send(code, json.dumps(obj).encode(), "application/json")
+
+    def _body(self) -> dict:
+        n = int(self.headers.get("Content-Length") or 0)
+        if n <= 0 or n > 4096:
+            return {}
+        try:
+            data = json.loads(self.rfile.read(n).decode() or "{}")
+        except (ValueError, UnicodeDecodeError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    # -- verbs ----------------------------------------------------------------- #
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        if not self._origin_ok():
+            return self._send(HTTPStatus.FORBIDDEN, b"origin not allowed", "text/plain")
+        self.send_response(HTTPStatus.NO_CONTENT)
+        self._cors()
+        self.end_headers()
+
+    def do_GET(self) -> None:  # noqa: N802
+        self.bridge.requests += 1
+        path = self.path.split("?", 1)[0]
+        if path in ("/", "/index.html"):
+            page = self.bridge.page if self.bridge.page else BUILTIN_PAGE
+            try:
+                return self._send(HTTPStatus.OK, page.read_bytes(), "text/html; charset=utf-8")
+            except OSError as e:
+                return self._send(HTTPStatus.NOT_FOUND, f"page not found: {e}".encode(), "text/plain")
+        if path == "/test":
+            return self._send(HTTPStatus.OK, BUILTIN_PAGE.read_bytes(), "text/html; charset=utf-8")
+        if path == "/api/state":
+            if not self._origin_ok():
+                return self._json(HTTPStatus.FORBIDDEN, {"error": "origin not allowed"})
+            snap = self.bridge.link.snapshot()
+            snap["bridge"] = {"version": self.bridge.version, "port": self.bridge.port}
+            return self._json(HTTPStatus.OK, snap)
+        self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
+
+    def do_POST(self) -> None:  # noqa: N802
+        self.bridge.requests += 1
+        if not self._origin_ok():
+            return self._json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "origin not allowed"})
+        link = self.bridge.link
+        path = self.path.split("?", 1)[0]
+        body = self._body()
+        try:
+            if path == "/api/targets":
+                deg = body.get("deg")
+                if not isinstance(deg, list) or len(deg) > 12:
+                    return self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "deg must be a list"})
+                vals: list[float | None] = []
+                for d in deg:
+                    vals.append(float(d) if isinstance(d, (int, float)) and d == d else None)
+                link.set_targets(vals)
+                return self._json(HTTPStatus.OK, {"ok": True})
+            if path == "/api/enable":
+                msg = link.enable(int(body.get("mask", 0x3F)) & 0x3F)
+                return self._json(HTTPStatus.OK, {"ok": True, "msg": msg})
+            if path == "/api/disable":
+                link.disable(int(body.get("mask", 0x3F)) & 0x3F)
+                return self._json(HTTPStatus.OK, {"ok": True})
+            if path == "/api/estop":
+                link.estop()
+                return self._json(HTTPStatus.OK, {"ok": True})
+            if path == "/api/zero":
+                z = link.zero(int(body.get("joint", 0)))
+                return self._json(HTTPStatus.OK, {"ok": True, "zero": z})
+            if path == "/api/action":
+                cmd = str(body.get("command", "")).strip()
+                if not cmd or any(c in cmd for c in "<>,"):
+                    return self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "bad command"})
+                ok, msg = link.action(cmd)
+                return self._json(HTTPStatus.OK, {"ok": ok, "msg": msg})
+        except ProtocolError as e:
+            return self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": str(e)})
+        except (TypeError, ValueError) as e:
+            return self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(e)})
+        self._json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})

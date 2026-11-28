@@ -19,7 +19,7 @@ from collections.abc import Callable
 
 import models
 import profiles
-from models import ParamInfo, ProfilerStatus, ProfileSection, TelemetryFrame, TextInfo
+from models import JointInfo, ParamInfo, ProfilerStatus, ProfileSection, TelemetryFrame, TextInfo
 from protocol import CATEGORY, Protocol, ProtocolError, split_frame
 from transport import Transport
 
@@ -174,6 +174,60 @@ class RobotClient:
         if tag != CATEGORY + "A" or not args:
             raise ProtocolError(f"action not supported by this firmware: {tag},{args}")
         return args[0] == "1", ",".join(args[1:]).strip()
+
+    # -- joints (<KJ...>, CanBench) ----------------------------------------------- #
+    def joints(self) -> tuple[int, int, int] | None:
+        """<KJ> -> (count, enabled mask, mode). None on firmware without joints (error frame)."""
+        tag, args = split_frame(self.proto.request(f"{CATEGORY}J"))
+        if tag != CATEGORY + "J" or len(args) < 3:
+            return None
+        return int(args[0]), int(args[1]), int(args[2])
+
+    def joint(self, n: int) -> JointInfo:
+        """<KJ#> -> one joint's label, state, angle, endpoints, home and goal (degrees)."""
+        tag, args = split_frame(self.proto.request(f"{CATEGORY}J{n}"))
+        if tag != f"{CATEGORY}J{n}" or len(args) < 7:
+            raise ProtocolError(f"joint {n}: {tag},{args}")
+        return JointInfo(n=n, label=args[0], state=int(args[1]), pos=int(args[2]) / 10.0,
+                         vmin=int(args[3]) / 10.0, vmax=int(args[4]) / 10.0,
+                         home=int(args[5]) / 10.0, goal=int(args[6]) / 10.0)
+
+    def joint_targets(self, degrees: list[float | None]) -> int:
+        """<KJP,...> - goals in degrees for J1..Jn (None = leave that joint alone). Returns the
+        mask of enabled joints that took one; the robot clamps each to its endpoints."""
+        fields = ["" if d is None else str(int(round(d * 10))) for d in degrees]
+        tag, args = split_frame(self.proto.request(f"{CATEGORY}JP," + ",".join(fields)))
+        if tag != CATEGORY + "JP" or not args:
+            raise ProtocolError(f"targets: {tag},{args}")
+        return int(args[0])
+
+    def joint_enable(self, mask: int = 0x3F) -> tuple[int, str]:
+        """<KJE,mask> - torque on (each starts where it is). Returns (enabled mask, why not)."""
+        tag, args = split_frame(self.proto.request(f"{CATEGORY}JE,{mask}", timeout=2.0))
+        if tag != CATEGORY + "JE" or not args:
+            raise ProtocolError(f"enable: {tag},{args}")
+        return int(args[0]), ",".join(args[1:]).strip()
+
+    def joint_disable(self, mask: int = 0x3F) -> int:
+        """<KJD,mask> - torque off. Returns the mask still enabled."""
+        tag, args = split_frame(self.proto.request(f"{CATEGORY}JD,{mask}"))
+        if tag != CATEGORY + "JD" or not args:
+            raise ProtocolError(f"disable: {tag},{args}")
+        return int(args[0])
+
+    def joint_estop(self) -> None:
+        """<KJX> - every joint off at once."""
+        tag, args = split_frame(self.proto.request(f"{CATEGORY}JX"))
+        if tag != CATEGORY + "JX":
+            raise ProtocolError(f"estop: {tag},{args}")
+
+    def joint_zero(self, n: int) -> float:
+        """<KJZ,n> - joint n's current angle becomes 0 deg (RAM until save()). Returns the new
+        joint.jN.zero in motor degrees."""
+        tag, args = split_frame(self.proto.request(f"{CATEGORY}JZ,{n}"))
+        if tag != CATEGORY + "JZ" or len(args) < 2:
+            raise ProtocolError(f"zero J{n} refused (no position from the motor?)")
+        return int(args[1]) / 10.0
 
     # -- text keys (BallBot 0.7.9+) ------------------------------------------- #
     def texts(self) -> list[TextInfo]:

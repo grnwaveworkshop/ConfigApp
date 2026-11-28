@@ -1,0 +1,246 @@
+"""JointLink: the joints of a connected CanBench, for the Joints tab and the web bridge.
+
+Owns no connection: attach() it to a RobotClient that is already open. It keeps
+  - the joint table (<KJ#>: label, state, endpoints, home), refreshed every couple of seconds,
+  - the newest telemetry frame (feed it with on_telemetry()),
+  - one pending set of targets: set_targets() from a slider or the browser only REPLACES it, and
+    a worker thread sends the newest one at most every 1/TARGET_HZ, so dragging never floods
+    the link and the robot always gets the latest pose,
+  - the last pose sent, sent again every KEEPALIVE_S while a joint is enabled. The robot holds
+    where it has got to when targets stop for safety.hostTimeoutMs (500 ms), which would otherwise
+    stop a long move partway once the slider stops; now only a dead ConfigApp or USB link does.
+Enable clears both, so a pose from before can never move a joint that was just switched on.
+Enable / disable / e-stop / zero go straight out on the caller's thread (RobotClient requests are
+serialised by Protocol's lock, so this is safe next to the app's own io worker).
+"""
+from __future__ import annotations
+
+import threading
+import time
+from collections.abc import Callable
+
+from client import RobotClient
+from models import JointInfo, TelemetryFrame
+from protocol import ProtocolError
+
+TARGET_HZ = 25              # most target frames per second (the robot's limiter smooths between)
+KEEPALIVE_S = 0.2           # resend the last pose this often while enabled (robot host timeout 0.5 s)
+TABLE_REFRESH_S = 2.0
+STATES = {0: "off", 1: "no reply", 2: "ready", 3: "enabled", 4: "fault", 5: "bad config"}
+MODES = {0: "idle", 1: "enabled", 2: "live", 3: "fault"}
+
+
+class JointLink:
+    def __init__(self, on_status: Callable[[str], None] | None = None) -> None:
+        self._bot: RobotClient | None = None
+        self._lock = threading.RLock()
+        self._wake = threading.Event()
+        self._pending: list[float | None] | None = None
+        self._last_pose: list[float | None] | None = None   # the pose the robot has, for keep-alive
+        self._send_lock = threading.Lock()    # worker's take-and-send vs enable
+        self._last_sent = 0.0
+        self._table: list[JointInfo] = []
+        self._count = 0
+        self._mask = 0
+        self._mode = 0
+        self._frame: TelemetryFrame | None = None
+        self._frame_t = 0.0
+        self._table_t = 0.0
+        self._on_status = on_status or (lambda _m: None)
+        self.last_error = ""
+        self.targets_sent = 0
+        self.keepalives_sent = 0
+        self._running = True
+        self._thread = threading.Thread(target=self._worker, daemon=True, name="joint-link")
+        self._thread.start()
+
+    # -- connection ------------------------------------------------------------ #
+    def attach(self, bot: RobotClient) -> bool:
+        """Learn the joints of a just-connected robot. False = it has none (not a CanBench)."""
+        info = bot.joints()
+        if info is None:
+            self.detach()
+            return False
+        with self._lock:
+            self._bot = bot
+            self._count, self._mask, self._mode = info
+            self._pending = None
+            self._last_pose = None
+        self.refresh_table()
+        return True
+
+    def detach(self) -> None:
+        with self._lock:
+            self._bot = None
+            self._table = []
+            self._count = 0
+            self._frame = None
+            self._pending = None
+            self._last_pose = None
+
+    @property
+    def attached(self) -> bool:
+        with self._lock:
+            return self._bot is not None and self._bot.is_open
+
+    def close(self) -> None:
+        self._running = False
+        self._wake.set()
+
+    # -- data in --------------------------------------------------------------- #
+    def on_telemetry(self, fr: TelemetryFrame) -> None:
+        with self._lock:
+            self._frame = fr
+            self._frame_t = time.time()
+            self._mode = int(fr.raw.get("mode", self._mode))
+
+    def refresh_table(self) -> None:
+        with self._lock:
+            bot, n = self._bot, self._count
+        if bot is None:
+            return
+        try:
+            head = bot.joints()
+            rows = [bot.joint(i) for i in range(1, n + 1)]
+        except ProtocolError as e:
+            self.last_error = str(e)
+            return
+        with self._lock:
+            if head:
+                self._count, self._mask, self._mode = head
+            self._table = rows
+            self._table_t = time.time()
+
+    # -- commands -------------------------------------------------------------- #
+    def set_targets(self, degrees: list[float | None]) -> None:
+        """Newest pose wins: replaces any pose not sent yet. None = leave that joint alone."""
+        with self._lock:
+            if self._bot is None:
+                return
+            if self._pending is None:
+                self._pending = list(degrees)
+            else:   # merge: a joint not mentioned now keeps its still-unsent value
+                self._pending = [d if d is not None else p for d, p in zip(degrees, self._pending)]
+        self._wake.set()
+
+    def enable(self, mask: int = 0x3F) -> str:
+        bot = self._need()
+        with self._send_lock:       # no target from before may land after the enable
+            with self._lock:
+                self._pending = None
+                self._last_pose = None
+            on, why = bot.joint_enable(mask)
+        with self._lock:
+            self._mask = on
+        self._table_t = 0.0
+        self._wake.set()
+        return why or f"enabled mask {on}"
+
+    def disable(self, mask: int = 0x3F) -> None:
+        bot = self._need()
+        with self._lock:
+            self._pending = None
+            if mask & 0x3F == 0x3F:
+                self._last_pose = None
+        on = bot.joint_disable(mask)
+        with self._lock:
+            self._mask = on
+        self._table_t = 0.0
+
+    def estop(self) -> None:
+        with self._lock:            # never waits for the send lock: e-stop goes out at once
+            self._pending = None
+            self._last_pose = None
+            bot = self._bot
+        if bot is not None:
+            bot.joint_estop()
+            with self._lock:
+                self._mask = 0
+        self._table_t = 0.0
+
+    def zero(self, n: int) -> float:
+        z = self._need().joint_zero(n)
+        self._table_t = 0.0
+        self._wake.set()
+        return z
+
+    def action(self, command: str) -> tuple[bool, str]:
+        ok, msg = self._need().run_action(command)
+        self._table_t = 0.0
+        self._wake.set()
+        return ok, msg
+
+    def _need(self) -> RobotClient:
+        with self._lock:
+            bot = self._bot
+        if bot is None:
+            raise ProtocolError("no robot with joints connected")
+        return bot
+
+    # -- data out -------------------------------------------------------------- #
+    def snapshot(self) -> dict:
+        """Everything a UI needs, as plain data (also the web bridge's /api/state JSON)."""
+        with self._lock:
+            fr, rows, mode, count = self._frame, list(self._table), self._mode, self._count
+            age = time.time() - self._frame_t if self._frame_t else None
+            connected = self._bot is not None and self._bot.is_open
+        joints = []
+        for r in rows:
+            j = {"n": r.n, "label": r.label, "state": r.state, "stateName": STATES.get(r.state, "?"),
+                 "pos": r.pos, "sp": r.goal, "goal": r.goal, "min": r.vmin, "max": r.vmax, "home": r.home,
+                 "torque": None, "temp": None}
+            if fr is not None and age is not None and age < 1.0:
+                raw = fr.raw
+                if f"p{r.n}" in raw:
+                    j["pos"] = raw[f"p{r.n}"]
+                if f"s{r.n}" in raw:
+                    j["sp"] = raw[f"s{r.n}"]
+                if f"st{r.n}" in raw:
+                    j["state"] = int(raw[f"st{r.n}"])
+                    j["stateName"] = STATES.get(j["state"], "?")
+                if f"t{r.n}" in raw and raw[f"t{r.n}"] == raw[f"t{r.n}"]:
+                    j["torque"] = raw[f"t{r.n}"]
+                if f"c{r.n}" in raw and raw[f"c{r.n}"] == raw[f"c{r.n}"]:
+                    j["temp"] = raw[f"c{r.n}"]
+            j["enabled"] = j["state"] == 3
+            joints.append(j)
+        return {"connected": connected, "count": count, "mode": mode, "modeName": MODES.get(mode, "?"),
+                "telemetryAge": age, "joints": joints, "error": self.last_error}
+
+    # -- worker ---------------------------------------------------------------- #
+    def _worker(self) -> None:
+        while self._running:
+            self._wake.wait(timeout=KEEPALIVE_S / 2)
+            self._wake.clear()
+            if not self._running:
+                return
+            with self._lock:
+                bot = self._bot
+            if bot is None or not bot.is_open:
+                continue
+            gap = 1.0 / TARGET_HZ - (time.time() - self._last_sent)
+            if gap > 0:
+                time.sleep(gap)
+            with self._send_lock:
+                with self._lock:
+                    pose, self._pending = self._pending, None
+                    keepalive = False
+                    if pose is not None:   # merge: joints not in this pose keep their last target
+                        last = self._last_pose or [None] * len(pose)
+                        self._last_pose = [d if d is not None else o for d, o in zip(pose, last)]
+                    elif (self._last_pose is not None and self._mask
+                          and time.time() - self._last_sent >= KEEPALIVE_S):
+                        pose, keepalive = list(self._last_pose), True
+                if pose is not None:
+                    try:
+                        bot.joint_targets(pose)
+                        if keepalive:
+                            self.keepalives_sent += 1
+                        else:
+                            self.targets_sent += 1
+                        self._last_sent = time.time()
+                        self.last_error = ""
+                    except ProtocolError as e:
+                        self.last_error = str(e)
+            if time.time() - self._table_t > TABLE_REFRESH_S:
+                self.refresh_table()

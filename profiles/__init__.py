@@ -32,9 +32,11 @@ change needed to identify which robot is connected.
 """
 from __future__ import annotations
 
-from . import base, orchestron, rx80b, t4imu
+from . import base, canbench, orchestron, rx80b, t4imu
 
-ALL = [rx80b, orchestron, t4imu]
+# First match wins: CanBench first, its "joint" prefix is unique, and a later robot that also
+# has a ctrl.* page must not be taken for T4-IMU.
+ALL = [canbench, rx80b, orchestron, t4imu]
 
 # Current profile. Reassigned by client.py after a param sweep; models.py reads
 # this at parse time so ParamInfo/TelemetryFrame don't need a profile threaded

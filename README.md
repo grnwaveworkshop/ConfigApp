@@ -1,6 +1,6 @@
 # 🤖 Droid Config
 
-One config + telemetry app for an entire robot family — **RX-80B**, **Orchestron**, and **T4-IMU** — instead of three near-identical copies of the same tool.
+One config + telemetry app for an entire robot family — **RX-80B**, **Orchestron**, **T4-IMU** and **CanBench** — instead of near-identical copies of the same tool.
 
 Connect over USB **or Bluetooth LE**, and the app automatically figures out which robot it's talking to, pulls its full parameter list, and gives you a live GUI (or a scriptable CLI) to tune it — no reboot required for most changes.
 
@@ -25,12 +25,14 @@ So there's one app, and a small `profiles/` folder that tells it how to decode t
 - 🎛️ **Events** — Orchestron 2.31.0+: edit what the transmitter's switches, sticks and button pad do (`events.ini`) with dropdowns, **Learn** (move the control, it picks the channel), **Test**, the robot's own check of every line, and a live *fired* marker per rule. Works offline on a file too. 0.9.0 adds an **Activities** tab (random sounds, music playlists, sequences picked now and then, AUTO idle motion) and moving rules up and down. 0.12.0 (Orchestron 2.36.0) adds a **Buttons** tab: named buttons on any channel, each with a live *down* light, and **Capture** (hold the transmitter button, press Capture) to take its channel and value; rules use them with click / double / long / release and banks, and `cycle(...)` takes turns between 2 or 3 actions. 0.13.0 (Orchestron 2.37.0) adds the **repeat** gesture (fires again and again while a button is held, like a key's auto-repeat) and `set:KEY+=N` / `set:KEY-=N` (raise or lower a setting by a step, stopping at its range), for volume up / down buttons. 0.14.0 (Orchestron 2.38.0): random sounds and music are independent switches, so chatter can run during non-stop music; rules and activities can test `norandom` / `nomusic` (that one off).
 - 📂 **Text settings with dropdowns** — firmware with text keys (`<KX>`, BallBot 0.7.9+) gets a dropdown of the robot's own choices on the key's page, with what the robot did beside it. BallBot's `ctrl.policy.file` lists the learned policies on its SD card; picking one loads it (disarmed) and **Rescan** looks again after you copy files over.
 - 🔁 **Reboot** — robots whose action list has `reboot` (BallBot 0.7.2+) get a **Reboot** button in the top bar: it asks first, restarts the board (refused while armed) and reconnects by itself, over USB or BLE.
+- 🦾 **Joints** — robots that answer `<KJ>` (CanBench 0.1.0+, CAN joints on the T4CONX6) get a **Joints** tab: a torque switch, a target slider over the joint's endpoints, the measured angle, torque and temperature, and **Zero** per joint, plus Enable all, Disable all, **E-STOP**, Clear faults, Home and Scan buses. Sliders move enabled joints only (the robot clamps and limits speed); a disabled joint's slider follows the real joint.
+- 🌐 **Web bridge** — `py app.py --bridge` (or headless `py bridge.py --port COM7`) serves the robot-lamp configurator at `http://127.0.0.1:8765/` and lets its J1–J6 sliders drive the real joints, through the same link as the Joints tab. Local only; other web origins are refused unless you pass `--allow-origin`. `py bridge.py --sim` runs it against a simulated CanBench (`sim_canbench.py`), no board needed.
 - 📟 **Terminal** — start with `py app.py --terminal` for a **Terminal** tab: what the robot prints on its console (boot messages after a Reboot, warnings, errors, `[REMOTE]` lines), which no serial monitor can show while the app holds the port. Follows the newest line; Copy all and Save.
 - ✅ **Real send/confirm feedback** — you see *sending...* the instant you move a slider, and a clear ✓/✗ once the board actually replies. No more wondering if a change "took."
 - ⚠️ **Unsaved-changes banner** — config edits are live/RAM-only until you hit **Save to SD**; a persistent warning reminds you it isn't durable yet.
 - 📶 **USB or BLE** — wired serial, or wireless to an HM-10 class module (BallBot's `bt.*` link). Same protocol, same app; pick BLE in the connect bar or pass `--ble` to the CLI.
 - 🖥️ **GUI and CLI** — a full Dear PyGui desktop app for interactive tuning, plus a headless REPL for scripting and quick smoke tests.
-- 🧩 **Extensible** — adding support for a fourth robot is a new ~30-line file in `profiles/`, not a new app.
+- 🧩 **Extensible** — adding support for another robot is a new ~30-line file in `profiles/`, not a new app.
 
 ## 🚀 Quick start
 
@@ -40,6 +42,11 @@ pip install -r requirements.txt
 # GUI
 py app.py
 py app.py --terminal      # plus a Terminal tab: the robot's console output
+py app.py --bridge        # plus the web bridge: the lamp configurator drives the joints (CanBench)
+
+# web bridge without the GUI
+py bridge.py --list       # COM ports
+py bridge.py --port COM7  # or --sim for a pretend CanBench
 
 # or headless CLI
 py cli.py --list          # see available COM ports
@@ -66,6 +73,7 @@ In the CLI:
 |---|---|
 | **RX-80B** | `hero.*`, `lift.*` |
 | **Orchestron** | `stormtrooper.*` |
+| **CanBench** | `joint.*` (checked first: a robot with `joint.*` is CanBench even if it also has `ctrl.*`) |
 | **T4-IMU** | `ctrl.*`, `est.*`, `cal.*`, `drive.*`, `diag.*` (v0.6.94+); `balance.*`, `velocity.*`, `turn.*`, `kin.*`, `phys.*`, `imu.*`, `move.*` (older) |
 
 An unrecognized robot still works for config editing (`profiles/base.py`) — it just won't have a decoded telemetry dashboard until it gets its own profile.

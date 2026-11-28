@@ -3,7 +3,7 @@
 ## Overview
 
 A single Python config/telemetry tool that talks to any robot in the
-Orchestron/RX-80B/T4-IMU family over the shared `<K...>` serial protocol. One
+Orchestron/RX-80B/T4-IMU/CanBench family over the shared `<K...>` serial protocol. One
 app instead of three near-identical copies - the protocol, config paging, and
 GUI are 100% generic; only the telemetry field layout and scale table differ
 per robot, and those live in `profiles/`.
@@ -103,6 +103,21 @@ older firmware, is decided from the channel values (`eventsini.buttons_down()`, 
 Line numbers are 1-based file lines. The Events tab keys problems and fired notices to the
 line objects of the file the robot loaded, so they stay on the right row while you edit.
 
+CanBench (CAN joints, firmware 0.1.0+) adds joints. Angles are tenths of a joint degree; the
+full reference is CanBench `docs/PROTOCOL.md`:
+
+```
+<KJ>                  -> <KJ,count,enabledMask,mode>
+<KJ#>                 -> <KJ#,label,state,pos,min,max,home,goal>   joint # (1-6)
+<KJP,a,b,c,d,e,f>     -> <KJP,mask>             targets; empty field = leave that joint; clamped
+<KJE,mask>            -> <KJE,enabledMask,why>  torque on, starting from where each joint is
+<KJD,mask>            -> <KJD,enabledMask>      torque off
+<KJX>                 -> <KJX,1>                e-stop
+<KJZ,#>               -> <KJZ,#,zero> | <KE0,2> this angle becomes 0 deg
+```
+
+A robot that answers `<KJ>` gets the Joints tab (`JointLink.attach()` decides on connect).
+
 Key ids are positional indices into the firmware's `ConfigParams.def` -
 append-only, never reordered. The app re-learns the full key map every
 connection via `<KC>` + a `<KN##>` sweep; nothing is hardcoded client-side.
@@ -124,6 +139,11 @@ connection via `<KC>` + a `<KN##>` sweep; nothing is hardcoded client-side.
 | `cli.py` | Headless REPL for scripting/smoke tests |
 | `eventsini.py` | Orchestron's `events.ini` as an editable, round-trip-safe document (no UI, no I/O): rules (incl. named-button triggers and `cycle()`), buttons, modifiers, presets, activities, and the firmware's checks |
 | `events_page.py` | The Events tab: rule / button / modifier / activity editors, Learn and Capture, live inputs and button lights, fired markers, move up/down, robot load/save |
+| `joint_link.py` | `JointLink`: the connected robot's joints as plain data (`snapshot()`), state from telemetry; targets coalesced to 25 per second on a worker thread; enable, disable, e-stop, zero, actions |
+| `joints_page.py` | The Joints tab: torque switch, target slider, angle, torque / temperature and Zero per joint; commands on short-lived threads |
+| `webbridge.py` | `WebBridge`: HTTP on 127.0.0.1 (ThreadingHTTPServer). Serves a page at `/` and `web/bridge.html` at `/test`, and the `/api/*` calls on the shared `JointLink`. Other web origins get 403 unless allowed |
+| `bridge.py` | The web bridge without the GUI: `--port COMx`, `--sim`, `--list`, `--http PORT`, `--page`, `--allow-origin` |
+| `sim_canbench.py` | `SimCanBench`: a `Transport` that answers like CanBench (six simulated joints), keys read from `../CanBench/src/ConfigParams.def` |
 | `tests/` | `py -m unittest discover tests`: the events.ini model, file commands, text keys and the console text against simulated robots |
 
 ## Config paging is fully generic
@@ -163,6 +183,11 @@ firmware change needed to identify which robot is connected. Unknown/no match
 falls back to `profiles/base.py` (config editing still works; the Dashboard
 tab just has no telemetry fields to show).
 
+The first match in `profiles.ALL` wins, so the order matters: CanBench (`joint`) comes first,
+because its `joint` prefix is unique to it, and a later firmware with both `joint.*` and `ctrl.*`
+must not be taken for T4-IMU. A profile can also set `AUTO_STREAM = (hz, mask)` to start telemetry
+on connect (CanBench: 20 Hz, every group), and `JOINTS` to say it has joints.
+
 ## Threading model
 
 All robot I/O (`RobotClient` calls) runs on a single background worker thread
@@ -171,3 +196,15 @@ fed by a job queue (`io_q`). The Dear PyGui render loop polls shared state
 thread - Dear PyGui widget calls aren't thread-safe. Slider/input edits are
 debounced (120 ms) before being sent, so dragging a slider doesn't flood the
 link with a `<KS...>` command per frame.
+
+Joints add three more threads, all going through the same `RobotClient`, whose requests the
+`Protocol` lock serialises:
+
+- `JointLink`'s target sender: slider and bridge targets overwrite one pending set, and the thread
+  sends the latest at most 25 times a second (`TARGET_HZ`).
+- The Joints tab's buttons run each command on a short-lived thread, so a robot that doesn't answer
+  can't freeze the render loop.
+- `WebBridge` serves each HTTP request on its own thread (ThreadingHTTPServer).
+
+The GUI and the bridge share one `JointLink`, so both show the same state. On exit the app stops
+the bridge and disables the joints.
