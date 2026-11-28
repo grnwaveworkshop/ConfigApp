@@ -277,7 +277,7 @@ def test_edits_keep_end_of_line_comments():
     assert doc.presets() == {"deep": [("fx.pitch.amount", "80")]}
 
 
-ORCHESTRON = Path(__file__).resolve().parents[3] / "Teensy4VocalizerV3" / "Software" / "Orchestron"
+ORCHESTRON = Path(__file__).resolve().parents[2] / "Orchestron"
 
 
 def _firmware_settings() -> dict[str, tuple[int, int]] | None:

@@ -1,6 +1,6 @@
 """Orchestron profile.
 
-See d:\\OneDrive\\Projects\\Electronics\\Teensy4VocalizerV3\\Software\\Orchestron\\src\\CommandProtocol.cpp
+See d:\\OneDrive\\Projects\\Electronics\\Software\\Orchestron\\src\\CommandProtocol.cpp
 for the firmware side of this telemetry layout.
 """
 from __future__ import annotations
