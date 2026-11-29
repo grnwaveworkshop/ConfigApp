@@ -1,6 +1,34 @@
 # Changelog
+## ConfigApp (Droid Config)
 
 All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+---
+
+## [Unreleased]
+
+## [0.17.0] - 2026-11-28
+
+The Joints tab after the first bench session with real motors (CanBench 0.2.0).
+
+### Added
+- **Speed slider per joint** (`joint.jN.maxVel`, deg/s): sent once it rests 0.3 s, and follows
+  changes made on the Config tab.
+- **CAN id box and Set button per joint:** runs `setid:N,ID` (RobStride, torque off; the button
+  is greyed out otherwise). The box follows the robot's `canId` without overwriting a typed id.
+- **Save to SD** button on the Joints tab.
+- **Why a joint faulted:** a red line above the table shows each joint's note from `<KJ#>` (the
+  fault reason, or its last fault, kept through Clear faults). JointLink fetches the joint table
+  as soon as a state changes, so it appears at once.
+- `JointLink.param()`, `read_param()`, `set_param()`, `save()`; `JointInfo.note`.
+- SimCanBench answers `setid` like the firmware and keeps a fault note; tests for both.
+
+### Changed
+- **Target sliders clamp to the joint's endpoints** (`min` / `max` from the config), Ctrl+click
+  typing included, and a disabled joint's slider stays inside them while it follows the joint.
 
 ## [0.16.0] - 2026-11-28
 
@@ -27,22 +55,10 @@ All notable changes to this project will be documented in this file.
   `zero` and `action`. Requests from other web origins get 403 unless allowed with `--allow-origin`.
 - `sim_canbench.SimCanBench`: a pretend CanBench (six simulated joints) that answers the
   firmware's protocol, reading its keys from `../CanBench/src/ConfigParams.def`. `bridge.py --sim`.
-
-### Changed (bench, 2026-11-28)
-- Joints tab: a CAN id box and Set button per joint (runs `setid:N,ID`; RobStride, torque off; the
-  box follows the robot's `canId`). SimCanBench answers `setid` like the firmware.
-- Joints tab: a speed slider per joint (`joint.jN.maxVel`, sent once it rests 0.3 s; follows the
-  Config tab) and a Save to SD button. A red line above the table shows why each joint faulted
-  (or its last fault, kept through Clear faults), from the new `<KJ#>` note field (a column was
-  off-screen in a normal-width window); the table is fetched again as soon as a joint's state
-  changes, so the note appears at once. The target sliders clamp to the joint's endpoints, Ctrl+click
-  typing included, and a disabled joint's slider stays inside them while it follows the real joint.
-
-### Tests
-- `test_canbench`: detection order, the joint table, enable, clamp and move, targets ignored while
-  disabled, the "why" of a refused enable, zero, telemetry decoding, actions, JointLink snapshot and
-  coalescing, the fault note kept through clear, the keep-alive finishing a long move, enable dropping the old pose, and the bridge
-  (state, targets, e-stop, other origins refused, the test page).
+- `tests/test_canbench.py`: detection order, the joint table, enable, clamp and move, targets
+  ignored while disabled, the reason for a refused enable, zero, telemetry decoding, actions,
+  JointLink snapshot, coalescing and keep-alive, and the bridge (state, targets, e-stop, other
+  origins refused, the test page).
 
 ## [0.15.2] - 2026-11-01
 
