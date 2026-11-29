@@ -41,7 +41,8 @@ class _S:
     msg_new = False
     next_refresh = 0.0
     speed_pending: dict[int, tuple[int, float]] = {}
-    id_seen: dict[int, int] = {}       # joint -> the canId last shown, so a typed id isn't overwritten   # joint -> (deg/s, time of the last drag)
+    id_seen: dict[int, int] = {}
+    sweep_pick: set[int] = set()       # joints ticked in the Sweep column (kept when the rows rebuild)       # joint -> the canId last shown, so a typed id isn't overwritten   # joint -> (deg/s, time of the last drag)
     limits: dict[int, tuple[float, float]] = {}   # joint -> (min, max) its slider was built with
     bridge_text: Callable[[], str] = staticmethod(lambda: "")
 
@@ -81,6 +82,13 @@ def build() -> None:
                        callback=lambda: _bg(lambda: (S.link.estop(), "E-STOP: every joint off")[1]))
         dpg.add_button(label="Clear faults", callback=lambda: _bg(lambda: S.link.action("clear")[1]))
         dpg.add_button(label="Home", callback=lambda: _bg(lambda: S.link.action("home")[1]))
+        dpg.add_button(label="Start sweep", tag="jt_sweep_start", callback=_on_sweep_start)
+        with dpg.tooltip(dpg.last_item()):
+            dpg.add_text("The joints ticked in the Sweep column run back and forth between their min and max,\n"
+                         "each at its own speed (the Speed sliders). They need Torque on first.\n"
+                         "Ends on Stop sweep, Disable, E-STOP or any fault. Moving a joint's slider takes\n"
+                         "just that joint out of the sweep.")
+        dpg.add_button(label="Stop sweep", callback=lambda: _bg(lambda: S.link.sweep(False)[1]))
         dpg.add_button(label="Save to SD", callback=lambda: _bg(lambda: "Saved to SD (config.ini)" if S.link.save()
                                                                else "✗ Save failed (SD card?)"))
         with dpg.tooltip(dpg.last_item()):
@@ -113,7 +121,7 @@ def _build_rows(joints: list[dict]) -> None:
     dpg.delete_item("jt_rows", children_only=True)
     with dpg.table(parent="jt_rows", header_row=True, policy=dpg.mvTable_SizingFixedFit,
                    row_background=True, borders_innerH=True):
-        for label, w in (("Joint", 150), ("State", 80), ("Torque", 60), ("Target (deg)", 250),
+        for label, w in (("Joint", 145), ("State", 75), ("Torque", 55), ("Sweep", 50), ("Target (deg)", 240),
                          ("Speed (deg/s)", 170), ("CAN id", 100), ("Angle", 70), ("N.m / C", 100), ("", 60)):
             dpg.add_table_column(label=label, init_width_or_weight=w, width_fixed=True)
         for j in joints:
@@ -122,11 +130,13 @@ def _build_rows(joints: list[dict]) -> None:
                 dpg.add_text(j["label"])
                 dpg.add_text(j["stateName"], tag=f"jt_state_{n}")
                 dpg.add_checkbox(tag=f"jt_on_{n}", callback=_on_torque, user_data=n)
+                dpg.add_checkbox(tag=f"jt_sw_{n}", default_value=n in S.sweep_pick,
+                                 callback=_on_sweep_pick, user_data=n)
                 lo, hi = float(j["min"]), float(j["max"])
                 if hi <= lo:
                     hi = lo + 0.1
                 dpg.add_slider_float(tag=f"jt_slider_{n}", min_value=lo, max_value=hi,
-                                     default_value=min(hi, max(lo, float(j["pos"]))), width=240,
+                                     default_value=min(hi, max(lo, float(j["pos"]))), width=230,
                                      format="%.1f", callback=_on_slider, user_data=n, clamped=True)
                 _S.limits[n] = (lo, hi)
                 sp = S.link.param(f"joint.j{n}.maxVel") if S.link else None
@@ -173,6 +183,28 @@ def _send_speeds() -> None:
         del S.speed_pending[n]
         _bg(lambda n=n, v=v: f"J{n} speed {S.link.set_param(f'joint.j{n}.maxVel', v)} deg/s "
                              "(Save to SD to keep it)")
+
+
+def _on_sweep_pick(sender, app_data, user_data) -> None:
+    (S.sweep_pick.add if app_data else S.sweep_pick.discard)(int(user_data))
+
+
+def _on_sweep_start(sender=None, app_data=None, user_data=None) -> None:
+    """Sweep the ticked joints. Refuses (and says which) if a ticked joint has torque off, so
+    nothing starts half-way: the robot itself also only sweeps enabled joints."""
+    if S.link is None:
+        return
+    picked = sorted(S.sweep_pick)
+    if not picked:
+        _note("Tick Sweep on the joints to sweep, then Start sweep")
+        return
+    enabled = {j["n"] for j in S.link.snapshot()["joints"] if j["enabled"]}
+    off = [n for n in picked if n not in enabled]
+    if off:
+        _note("Torque is off on " + ", ".join(f"J{n}" for n in off) + ": tick Torque first (or untick Sweep)")
+        return
+    mask = sum(1 << (n - 1) for n in picked)
+    _bg(lambda: S.link.sweep(True, mask)[1])
 
 
 def _on_set_id(sender, app_data, user_data) -> None:

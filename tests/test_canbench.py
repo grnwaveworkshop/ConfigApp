@@ -106,6 +106,41 @@ class CanBenchClientTest(unittest.TestCase):
         j2 = self.bot.joint(2)
         self.assertEqual((j2.state, j2.note), (2, "last fault: overtravel: past an endpoint"))
 
+    def test_sweep_runs_between_endpoints_until_stopped(self) -> None:
+        # J5's endpoints are -80..80 (sim-bench); brisk, but slow enough for the sim's lagging
+        # motor to reach each end before it turns
+        self.bot.set("joint.j5.maxVel", 240)
+        self.bot.set("joint.j5.maxAcc", 1000)
+        self.bot.joint_enable(1 << 4)
+        ok, msg = self.bot.run_action("sweep")
+        self.assertTrue(ok, msg)
+        self.assertEqual(self.bot.joints()[2], 4)                        # mode SWEEP
+        self.assertTrue(wait_for(lambda: self.bot.joint(5).pos > 78.0, timeout=3.0))
+        self.assertTrue(wait_for(lambda: self.bot.joint(5).pos < -78.0, timeout=3.0))
+        ok, msg = self.bot.run_action("stop")
+        self.assertTrue(ok)
+        self.assertEqual(self.bot.joints()[2], 1)                        # back to ENABLED
+        self.bot.run_action("sweep")
+        self.bot.joint_targets([None, None, None, None, 10.0, None])     # a host target ends it
+        self.assertEqual(self.bot.joints()[2], 2)
+
+    def test_sweep_mask_moves_only_the_chosen_joints(self) -> None:
+        self.bot.set("joint.j5.maxVel", 240)
+        self.bot.set("joint.j5.maxAcc", 1000)
+        self.bot.joint_enable((1 << 4) | (1 << 0))                       # J1 and J5 on
+        ok, msg = self.bot.run_action(f"sweep:{1 << 4}")                 # sweep J5 only
+        self.assertTrue(ok, msg)
+        self.assertIn("mask 16", msg)
+        here = self.bot.joint(1).pos
+        self.assertTrue(wait_for(lambda: self.bot.joint(5).pos > 78.0, timeout=3.0))
+        self.assertAlmostEqual(self.bot.joint(1).pos, here, delta=0.5)   # J1 held
+        self.bot.joint_targets([5.0, None, None, None, None, None])      # move J1: J5 sweeps on
+        self.assertEqual(self.bot.joints()[2], 4)
+        self.assertTrue(wait_for(lambda: self.bot.joint(5).pos < -78.0, timeout=3.0))
+        ok, msg = self.bot.run_action(f"sweep:{1 << 2}")                 # J3 has torque off
+        self.assertFalse(ok)
+        self.assertIn("none of those joints has torque on", msg)
+
     def test_setid_like_the_firmware(self) -> None:
         ok, msg = self.bot.run_action("setid:2,5")
         self.assertFalse(ok)

@@ -10,6 +10,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-11-28
+
+### Added
+- **Sweep test on the Joints tab:** a Sweep tick box per joint picks which joints take part, and
+  Start sweep / Stop sweep run it (CanBench's `sweep:MASK` / `stop`). Start refuses, naming the
+  joints, while a ticked joint has torque off. `JointLink.sweep(on, mask)` drops the pending and
+  last pose first, since the keep-alive would otherwise end the sweep. Moving a joint's slider takes
+  only that joint out of the sweep. Mode 4 is shown as SWEEP.
+  SimCanBench sweeps like the firmware (mask included); tests for both.
+
 ## [0.17.0] - 2026-11-28
 
 The Joints tab after the first bench session with real motors (CanBench 0.2.0).

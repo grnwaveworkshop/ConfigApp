@@ -27,7 +27,7 @@ TARGET_HZ = 25              # most target frames per second (the robot's limiter
 KEEPALIVE_S = 0.2           # resend the last pose this often while enabled (robot host timeout 0.5 s)
 TABLE_REFRESH_S = 2.0
 STATES = {0: "off", 1: "no reply", 2: "ready", 3: "enabled", 4: "fault", 5: "bad config"}
-MODES = {0: "idle", 1: "enabled", 2: "live", 3: "fault"}
+MODES = {0: "idle", 1: "enabled", 2: "live", 3: "fault", 4: "sweep"}
 
 
 class JointLink:
@@ -170,6 +170,15 @@ class JointLink:
         self._table_t = 0.0
         self._wake.set()
         return z
+
+    def sweep(self, on: bool = True, mask: int = 0x3F) -> tuple[bool, str]:
+        """Start (or stop) the robot's sweep test for the enabled joints in `mask`. Drops the
+        pending and last pose first: the keep-alive would resend it as a host target, and a host
+        target ends the sweep."""
+        with self._lock:
+            self._pending = None
+            self._last_pose = None
+        return self.action(f"sweep:{mask & 0x3F}" if on else "stop")
 
     def action(self, command: str) -> tuple[bool, str]:
         ok, msg = self._need().run_action(command)

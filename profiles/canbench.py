@@ -29,7 +29,7 @@ TELEMETRY_GROUPS: list[tuple[str, int, list[str]]] = [
 ]
 TELEMETRY_MASK_IMPLEMENTED = 0xFF
 
-MODE_NAMES: dict[int, str] = {0: "IDLE", 1: "ENABLED", 2: "LIVE", 3: "FAULT"}
+MODE_NAMES: dict[int, str] = {0: "IDLE", 1: "ENABLED", 2: "LIVE", 3: "FAULT", 4: "SWEEP"}
 
 # Joint states (Joints::State), for the Joints tab
 JOINT_STATES: dict[int, tuple[str, tuple[int, int, int]]] = {

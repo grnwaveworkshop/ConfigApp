@@ -31,6 +31,7 @@ CONFIGURATOR_RANGES = {1: (-180, 180), 2: (-20, 200), 3: (-165, 120), 4: (-150, 
 
 ACTIONS = [("Motors", "Enable all", "enable"), ("Motors", "Disable all", "disable"),
            ("Motors", "E-STOP", "estop"), ("Motors", "Clear faults", "clear"), ("Motors", "Home", "home"),
+           ("Motors", "Sweep test", "sweep"), ("Motors", "Stop", "stop"),
            ("Bus", "Scan buses", "scan"), ("System", "Status", "status")]
 
 
@@ -114,6 +115,8 @@ class SimCanBench(Transport):
         self._t_last = time.monotonic()
         self._host_ms = 0.0
         self._streaming = False
+        self._sweeping = False
+        self._sweep_mask = 0
         self._thread: threading.Thread | None = None
         self.sent: list[str] = []          # every frame body received, for tests
         self.t0 = time.monotonic()
@@ -185,6 +188,8 @@ class SimCanBench(Transport):
             return 3
         if not any(self.j[k].enabled for k in range(1, JOINTS + 1)):
             return 0
+        if self._sweeping:
+            return 4
         return 2 if self._streaming else 1
 
     def enabled_mask(self) -> int:
@@ -213,6 +218,9 @@ class SimCanBench(Transport):
                 continue
             vmax, amax = float(self._get(k, "maxVel", 60)), float(self._get(k, "maxAcc", 240))
             for _ in range(steps):
+                if J.enabled and self._sweeping and self._sweep_mask & (1 << (k - 1)) and J.sp == J.goal and J.spv == 0.0:
+                    lo, hi = self.limits(k)       # sweep: at one endpoint, head for the other
+                    J.goal = lo if J.goal >= hi else hi
                 if J.enabled:
                     err = J.goal - J.sp
                     hh = 0.5 * amax * h
@@ -347,6 +355,8 @@ class SimCanBench(Transport):
             if took:
                 self._host_ms = time.monotonic()
                 self._streaming = True
+                self._sweep_mask &= ~took          # a target takes only its joints out of a sweep
+                self._sweeping = self._sweeping and bool(self._sweep_mask & self.enabled_mask())
             return self._reply(f"KJP,{took}")
         if sub in "ED":
             mask = int(args) if args.isdigit() else 0x3F
@@ -358,11 +368,13 @@ class SimCanBench(Transport):
                     self.j[k].enabled = False
             if not self.enabled_mask():
                 self._streaming = False
+                self._sweeping = False
             return self._reply(f"KJD,{self.enabled_mask()}")
         if sub == "X":
             for k in range(1, JOINTS + 1):
                 self.j[k].enabled = False
             self._streaming = False
+            self._sweeping = False
             return self._reply("KJX,1")
         if sub == "Z":
             k = int(args) if args.isdigit() else 0
@@ -420,6 +432,7 @@ class SimCanBench(Transport):
                     self.j[k].goal = max(lo, min(hi, self._get(k, "home") / 10.0))
                     took |= 1 << (k - 1)
             self._streaming = False
+            self._sweeping = False
             return bool(took), f"homing mask {took}" if took else "no joint enabled"
         m = re.match(r"setid:(\d),(\d+)$", cmd)
         if m:                                  # as the firmware's Joints::SetMotorId
@@ -440,6 +453,29 @@ class SimCanBench(Transport):
             return True, f"J{k} motor id {old} changed to {new} (the motor keeps it); Save to SD so CanBench does too"
         if cmd == "scan":
             return True, "XTC1: nothing | XTC2: nothing (simulated joints only)"
+        m = re.match(r"sweep(?::(\d+))?$", cmd)
+        if m:                                  # sweep or sweep:MASK, like the firmware
+            want = int(m.group(1)) if m.group(1) and int(m.group(1)) > 0 else 0x3F
+            took = 0
+            for k in range(1, JOINTS + 1):
+                if not self.j[k].enabled:
+                    continue
+                if not want & (1 << (k - 1)):
+                    self.j[k].goal = self.j[k].sp      # enabled but not chosen: hold
+                    continue
+                self.j[k].goal = self.limits(k)[1]
+                took |= 1 << (k - 1)
+            self._sweeping = bool(took)
+            self._sweep_mask = took
+            self._streaming = False
+            return bool(took), (f"sweeping mask {took} between each joint's endpoints; stop to end" if took
+                                else "none of those joints has torque on")
+        if cmd == "stop":
+            self._sweeping = False
+            for k in range(1, JOINTS + 1):
+                if self.j[k].enabled:
+                    self.j[k].goal = self.j[k].sp
+            return True, "stopped: holding"
         if cmd == "status":
             return True, "printed on the console"
         return False, "unknown action"
@@ -449,6 +485,7 @@ class SimCanBench(Transport):
         with self._lock:
             self.j[j].faulted = True
             self.j[j].why = self.j[j].last_fault = why
+            self._sweeping = False
             if any(self.j[k].enabled for k in range(1, JOINTS + 1)):
                 for k in range(1, JOINTS + 1):
                     self.j[k].enabled = False
