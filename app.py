@@ -22,8 +22,8 @@ Orchestron 2.34+) also gets a "Loop profiler" table, polled while it is open.
 With --terminal, a Terminal tab shows the robot's console output (the text on the USB port
 that isn't a <K...> frame): boot messages after a Reboot, warnings, errors. terminal_page.py.
 
-A robot with joints (<KJ>, CanBench) gets a Joints tab: torque on/off, a target slider per joint,
-zero, e-stop (joints_page.py over joint_link.JointLink). With --bridge, a local web server
+A robot with joints (<KJ>: CanBench, RX-80B 2.10.0+) gets a Joints tab: torque on/off, a target
+slider per joint, sweep, e-stop (joints_page.py over joint_link.JointLink). With --bridge, a local web server
 (webbridge.py) lets a browser page - the robot-lamp configurator - drive the same joints:
 
     py app.py --bridge                       # http://127.0.0.1:8765/
@@ -131,7 +131,7 @@ state = AppState()
 bot: RobotClient | None = None
 io_q: "queue.Queue" = queue.Queue()
 io_running = True
-# The connected robot's joints (CanBench); shared by the Joints tab and the web bridge
+# The connected robot's joints (CanBench, RX-80B); shared by the Joints tab and the web bridge
 LINK = JointLink()
 BRIDGE = None            # webbridge.WebBridge with --bridge
 
@@ -516,7 +516,9 @@ def _connect(transport) -> None:
         state.desc_fetching = False
         state.desc_new = set()
     events_page.on_connect(b, fw, profiles.active.NAME)
-    auto = getattr(profiles.active, "AUTO_STREAM", None)    # (Hz, mask): CanBench's Joints tab
+    # (Hz, mask): the Joints tab needs positions. Only with joints: an RX-80B before 2.10.0 has no
+    # joint groups, and its frames would not match the layout
+    auto = getattr(profiles.active, "AUTO_STREAM", None) if has_joints else None
     if auto:
         b.stream(*auto)
     set_status(f"Connected - {profiles.active.NAME}, fw {fw // 10000}.{(fw // 100) % 100}.{fw % 100}, "
@@ -1352,7 +1354,7 @@ def build_layout() -> None:
             with dpg.tab(label="Events"):
                 events_page.build()
 
-            # Robots with joints (CanBench): shown while one is connected (main loop)
+            # Robots with joints (CanBench, RX-80B): shown while one is connected (main loop)
             with dpg.tab(label="Joints", tag="tab_joints", show=False):
                 joints_page.build()
 

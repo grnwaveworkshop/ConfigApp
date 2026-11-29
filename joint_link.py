@@ -1,4 +1,5 @@
-"""JointLink: the joints of a connected CanBench, for the Joints tab and the web bridge.
+"""JointLink: the joints of a connected robot (CanBench, RX-80B 2.10.0+), for the Joints tab and
+the web bridge. The count comes from the robot (<KJ>): CanBench has six, RX-80B ten.
 
 Owns no connection: attach() it to a RobotClient that is already open. It keeps
   - the joint table (<KJ#>: label, state, endpoints, home), refreshed every couple of seconds,
@@ -19,6 +20,7 @@ import threading
 import time
 from collections.abc import Callable
 
+import profiles
 from client import RobotClient
 from models import JointInfo, TelemetryFrame
 from protocol import ProtocolError
@@ -27,7 +29,7 @@ TARGET_HZ = 25              # most target frames per second (the robot's limiter
 KEEPALIVE_S = 0.2           # resend the last pose this often while enabled (robot host timeout 0.5 s)
 TABLE_REFRESH_S = 2.0
 STATES = {0: "off", 1: "no reply", 2: "ready", 3: "enabled", 4: "fault", 5: "bad config"}
-MODES = {0: "idle", 1: "enabled", 2: "live", 3: "fault", 4: "sweep"}
+MODES = {0: "idle", 1: "enabled", 2: "live", 3: "fault", 4: "sweep"}   # CanBench's; others: the profile's
 
 
 class JointLink:
@@ -47,6 +49,7 @@ class JointLink:
         self._frame_t = 0.0
         self._table_t = 0.0
         self._states: tuple[int, ...] = ()
+        self._modes: dict[int, str] = MODES
         self._on_status = on_status or (lambda _m: None)
         self.last_error = ""
         self.targets_sent = 0
@@ -57,18 +60,29 @@ class JointLink:
 
     # -- connection ------------------------------------------------------------ #
     def attach(self, bot: RobotClient) -> bool:
-        """Learn the joints of a just-connected robot. False = it has none (not a CanBench)."""
+        """Learn the joints of a just-connected robot. False = it has none (no <KJ>)."""
         info = bot.joints()
         if info is None:
             self.detach()
             return False
+        prof = profiles.active
         with self._lock:
             self._bot = bot
             self._count, self._mask, self._mode = info
             self._pending = None
             self._last_pose = None
+            # CanBench's modes are its own (enabled, live, sweep...); another robot with joints
+            # reports its operating mode (RX-80B: idle, manual, control, auto)
+            own = hasattr(prof, "JOINTS") and prof.NAME != "CanBench"
+            self._modes = {k: v.lower() for k, v in prof.MODE_NAMES.items()} if own else MODES
         self.refresh_table()
         return True
+
+    @property
+    def all_mask(self) -> int:
+        """Every joint of this robot (bit 0 = joint 1)."""
+        with self._lock:
+            return (1 << self._count) - 1 if self._count else 0
 
     def detach(self) -> None:
         with self._lock:
@@ -130,8 +144,10 @@ class JointLink:
                 self._pending = [d if d is not None else p for d, p in zip(degrees, self._pending)]
         self._wake.set()
 
-    def enable(self, mask: int = 0x3F) -> str:
+    def enable(self, mask: int | None = None) -> str:
+        """Torque on for the joints in mask (None = all). Returns why any didn't come on."""
         bot = self._need()
+        mask = self.all_mask if mask is None else mask & self.all_mask
         with self._send_lock:       # no target from before may land after the enable
             with self._lock:
                 self._pending = None
@@ -143,45 +159,67 @@ class JointLink:
         self._wake.set()
         return why or f"enabled mask {on}"
 
-    def disable(self, mask: int = 0x3F) -> None:
+    def disable(self, mask: int | None = None) -> None:
+        """Torque off for the joints in mask (None = all)."""
         bot = self._need()
+        every = self.all_mask
+        mask = every if mask is None else mask & every
         with self._lock:
             self._pending = None
-            if mask & 0x3F == 0x3F:
+            if mask == every:
                 self._last_pose = None
         on = bot.joint_disable(mask)
         with self._lock:
             self._mask = on
         self._table_t = 0.0
 
-    def estop(self) -> None:
+    def estop(self) -> str:
+        """Every joint off at once. Returns the robot's warning, if any (RX-80B: its RC mode switch)."""
         with self._lock:            # never waits for the send lock: e-stop goes out at once
             self._pending = None
             self._last_pose = None
             bot = self._bot
+        warning = ""
         if bot is not None:
-            bot.joint_estop()
+            warning = bot.joint_estop()
             with self._lock:
                 self._mask = 0
         self._table_t = 0.0
+        return warning
 
     def zero(self, n: int) -> float:
-        z = self._need().joint_zero(n)
+        bot = self._need()
+        with self._send_lock:       # the joint's frame moves: an old target would now mean a move
+            self._drop_pose()
+            z = bot.joint_zero(n)
         self._table_t = 0.0
         self._wake.set()
         return z
 
-    def sweep(self, on: bool = True, mask: int = 0x3F) -> tuple[bool, str]:
-        """Start (or stop) the robot's sweep test for the enabled joints in `mask`. Drops the
-        pending and last pose first: the keep-alive would resend it as a host target, and a host
-        target ends the sweep."""
+    def _drop_pose(self) -> None:
         with self._lock:
             self._pending = None
             self._last_pose = None
-        return self.action(f"sweep:{mask & 0x3F}" if on else "stop")
+
+    def sweep(self, on: bool = True, mask: int | None = None) -> tuple[bool, str]:
+        """Start (or stop) the robot's sweep test for the enabled joints in `mask` (None = all;
+        action() drops the keep-alive pose first: resent as a host target it would end the sweep)."""
+        mask = self.all_mask if mask is None else mask & self.all_mask
+        return self.action(f"sweep:{mask}" if on else "stop")
+
+    # Actions that only read: everything else changes what the joints do (home, sweep, stop,
+    # zero, enable, clear...), so the keep-alive must not resend the last slider pose after them
+    _READ_ONLY_ACTIONS = ("status", "scan", "dump", "param", "crash", "send")
 
     def action(self, command: str) -> tuple[bool, str]:
-        ok, msg = self._need().run_action(command)
+        bot = self._need()
+        if command.startswith(self._READ_ONLY_ACTIONS):
+            ok, msg = bot.run_action(command)
+        else:
+            # under the send lock, so a keep-alive the worker already took can't land after it
+            with self._send_lock:
+                self._drop_pose()
+                ok, msg = bot.run_action(command)
         self._table_t = 0.0
         self._wake.set()
         return ok, msg
@@ -219,6 +257,7 @@ class JointLink:
             fr, rows, mode, count = self._frame, list(self._table), self._mode, self._count
             age = time.time() - self._frame_t if self._frame_t else None
             connected = self._bot is not None and self._bot.is_open
+            modes = self._modes
         joints = []
         for r in rows:
             j = {"n": r.n, "label": r.label, "state": r.state, "stateName": STATES.get(r.state, "?"),
@@ -240,7 +279,7 @@ class JointLink:
                     j["temp"] = raw[f"c{r.n}"]
             j["enabled"] = j["state"] == 3
             joints.append(j)
-        return {"connected": connected, "count": count, "mode": mode, "modeName": MODES.get(mode, "?"),
+        return {"connected": connected, "count": count, "mode": mode, "modeName": modes.get(mode, "?"),
                 "telemetryAge": age, "joints": joints, "error": self.last_error}
 
     # -- worker ---------------------------------------------------------------- #

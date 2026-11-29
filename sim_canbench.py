@@ -439,8 +439,8 @@ class SimCanBench(Transport):
             k, new = int(m.group(1)), int(m.group(2))
             if not 1 <= k <= JOINTS or not self.used(k) or self._get(k, "protocol") != 1:
                 return False, f"J{k} is not a RobStride joint"
-            if self.j[k].enabled:
-                return False, f"J{k}: switch its torque off first"
+            if self.enabled_mask():
+                return False, "disable every joint first (setid waits for the motor's answer)"
             if not 1 <= new <= 126:
                 return False, "new id must be 1-126"
             old = self._get(k, "canId")
@@ -450,7 +450,7 @@ class SimCanBench(Transport):
                 if o != k and self.used(o) and self._get(o, "bus") == self._get(k, "bus") and self._get(o, "canId") == new:
                     return False, f"J{o} already uses id {new} on that bus"
             self._set_key(f"joint.j{k}.canId", new)
-            return True, f"J{k} motor id {old} changed to {new} (the motor keeps it); Save to SD so CanBench does too"
+            return True, f"J{k} motor id {old} changed to {new} (the motor answered); Save to SD so CanBench keeps it"
         if cmd == "scan":
             return True, "XTC1: nothing | XTC2: nothing (simulated joints only)"
         m = re.match(r"sweep(?::(\d+))?$", cmd)

@@ -70,3 +70,16 @@ DASHBOARD_CONTROLS: list[str] = ["enable", "disable", "estop", "clear", "home", 
 
 # Start streaming on connect (app 0.16.0): the Joints tab needs live positions.
 AUTO_STREAM = (20, 0xFF)
+
+# Joints tab (joints_page.py): what CanBench's joints have
+JOINT_SPEED_KEYS: dict[int, str] = {j: f"joint.j{j}.maxVel" for j in _J}
+JOINT_ID_KEYS: dict[int, str] = {j: f"joint.j{j}.canId" for j in _J}    # + Set (setid:, RobStride)
+JOINT_TORQUE = True             # t1..t6 / c1..c6: the N.m / C column
+JOINT_ZERO = True               # <KJZ>: the Zero column
+JOINT_BUTTONS: list[tuple[str, str, str]] = [
+    ("Scan buses", "scan", "List the motors answering on XTC1 and XTC2 (only while every joint is off)"),
+]
+JOINT_HELP = ("Sliders move enabled joints only (the robot clamps to the endpoints and limits speed). "
+              "Speed = the joint's speed limit (joint.jN.maxVel); acceleration, endpoints, gains and ids are "
+              "on the Config tab, page 'joint'. Zero = this angle becomes 0 deg. Save to SD keeps both. "
+              "After a fault every joint's torque is off: Clear faults, then tick Torque again.")

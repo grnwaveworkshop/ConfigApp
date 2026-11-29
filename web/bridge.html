@@ -94,10 +94,10 @@ async function poll() {
   } catch (e) { $('status').textContent = 'bridge: ' + e.message; }
   setTimeout(poll, 100);
 }
-$('en').onclick = () => api('/api/enable', { mask: 63 }).then(r => $('msg').textContent = r.msg || '').catch(e => $('msg').textContent = e.message);
-$('dis').onclick = () => api('/api/disable', { mask: 63 }).catch(e => $('msg').textContent = e.message);
+$('en').onclick = () => api('/api/enable', {}).then(r => $('msg').textContent = r.msg || '').catch(e => $('msg').textContent = e.message);
+$('dis').onclick = () => api('/api/disable', {}).catch(e => $('msg').textContent = e.message);
 $('home').onclick = () => api('/api/action', { command: 'home' }).then(r => $('msg').textContent = r.msg || '').catch(e => $('msg').textContent = e.message);
-$('stop').onclick = () => api('/api/estop', {}).catch(e => $('msg').textContent = e.message);
+$('stop').onclick = () => api('/api/estop', {}).then(r => $('msg').textContent = r.msg ? 'E-STOP: ' + r.msg : 'E-STOP').catch(e => $('msg').textContent = e.message);
 document.addEventListener('keydown', e => { if (e.key === 'Escape') api('/api/estop', {}); });
 poll();
 </script>

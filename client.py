@@ -175,7 +175,11 @@ class RobotClient:
             raise ProtocolError(f"action not supported by this firmware: {tag},{args}")
         return args[0] == "1", ",".join(args[1:]).strip()
 
-    # -- joints (<KJ...>, CanBench) ----------------------------------------------- #
+    # -- joints (<KJ...>: CanBench, RX-80B 2.10.0+) -------------------------------- #
+    # Enable, disable and e-stop get 3 s: RX-80B changes operating mode on them (MANUAL / IDLE),
+    # which stops, reads and resets its motors over RS-485 before it answers.
+    ALL_JOINTS = 0xFFFF     # "every joint" as a mask: each firmware keeps only its own bits
+
     def joints(self) -> tuple[int, int, int] | None:
         """<KJ> -> (count, enabled mask, mode). None on firmware without joints (error frame)."""
         tag, args = split_frame(self.proto.request(f"{CATEGORY}J"))
@@ -203,25 +207,27 @@ class RobotClient:
             raise ProtocolError(f"targets: {tag},{args}")
         return int(args[0])
 
-    def joint_enable(self, mask: int = 0x3F) -> tuple[int, str]:
+    def joint_enable(self, mask: int = ALL_JOINTS) -> tuple[int, str]:
         """<KJE,mask> - torque on (each starts where it is). Returns (enabled mask, why not)."""
-        tag, args = split_frame(self.proto.request(f"{CATEGORY}JE,{mask}", timeout=2.0))
+        tag, args = split_frame(self.proto.request(f"{CATEGORY}JE,{mask}", timeout=3.0))
         if tag != CATEGORY + "JE" or not args:
             raise ProtocolError(f"enable: {tag},{args}")
         return int(args[0]), ",".join(args[1:]).strip()
 
-    def joint_disable(self, mask: int = 0x3F) -> int:
+    def joint_disable(self, mask: int = ALL_JOINTS) -> int:
         """<KJD,mask> - torque off. Returns the mask still enabled."""
-        tag, args = split_frame(self.proto.request(f"{CATEGORY}JD,{mask}"))
+        tag, args = split_frame(self.proto.request(f"{CATEGORY}JD,{mask}", timeout=3.0))
         if tag != CATEGORY + "JD" or not args:
             raise ProtocolError(f"disable: {tag},{args}")
         return int(args[0])
 
-    def joint_estop(self) -> None:
-        """<KJX> - every joint off at once."""
-        tag, args = split_frame(self.proto.request(f"{CATEGORY}JX"))
+    def joint_estop(self) -> str:
+        """<KJX> - every joint off at once. Returns the robot's warning, if it sends one (RX-80B:
+        its RC mode switch would take it back); CanBench sends none."""
+        tag, args = split_frame(self.proto.request(f"{CATEGORY}JX", timeout=3.0))
         if tag != CATEGORY + "JX":
             raise ProtocolError(f"estop: {tag},{args}")
+        return ",".join(args[1:]).strip()
 
     def joint_zero(self, n: int) -> float:
         """<KJZ,n> - joint n's current angle becomes 0 deg (RAM until save()). Returns the new

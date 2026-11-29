@@ -1,14 +1,18 @@
-"""The Joints tab (CanBench): drive each joint from a slider, switch torque on and off, zero it.
+"""The Joints tab: drive each joint from a slider, switch torque on and off, sweep, zero it.
 
-Shown only when the connected robot answers <KJ> (joint_link.JointLink.attach). Everything goes
-through the JointLink the app owns, which the web bridge (webbridge.py) shares - so the sliders
-here and the configurator in a browser drive the same robot, and both show the same state.
+Shown only when the connected robot answers <KJ> (joint_link.JointLink.attach): CanBench (six CAN
+joints) and RX-80B 2.10.0+ (Bob: head, rings, visor, lifter, hero arm). Everything goes through
+the JointLink the app owns, which the web bridge (webbridge.py) shares - so the sliders here and
+the configurator in a browser drive the same robot, and both show the same state.
 
-Rows: label | state | Torque checkbox | target slider (the joint's endpoints) | speed slider
-(joint.jN.maxVel, deg/s) | motor CAN id + Set (setid: RobStride, torque off) | measured angle |
-torque and temperature | Zero. Above the table, in red:
-each joint's note (why it faulted, or its last fault: kept through Clear).
-- The speed slider sets the joint's speed limit (RAM, sent once the slider rests for 0.3 s);
+The robot's profile says what its joints have (profiles/base.py JOINT_*): which setting each Speed
+slider sets, whether there is a CAN id column (CanBench), a torque / temperature column, a Zero
+button, and any extra buttons (CanBench: Scan buses; RX-80B: Calibrate).
+
+Rows: label | state | Torque | Sweep | target slider (the joint's endpoints) | speed slider |
+[CAN id + Set] | measured angle | [torque and temperature] | [Zero]. Above the table, in red:
+each joint's note (why it is off or faulted), joints with the same note on one line.
+- The speed slider sets the joint's speed setting (RAM, sent once the slider rests for 0.3 s);
   Save to SD keeps it, like Zero.
 - A slider sends targets only to an enabled joint (the robot ignores the rest), at most 25 a
   second (JointLink coalesces). While a joint is off its slider follows the real joint, so
@@ -24,6 +28,7 @@ from collections.abc import Callable
 
 import dearpygui.dearpygui as dpg
 
+import profiles
 from joint_link import JointLink
 from protocol import ProtocolError
 
@@ -40,14 +45,20 @@ class _S:
     msg = ""
     msg_new = False
     next_refresh = 0.0
-    speed_pending: dict[int, tuple[int, float]] = {}
-    id_seen: dict[int, int] = {}
-    sweep_pick: set[int] = set()       # joints ticked in the Sweep column (kept when the rows rebuild)       # joint -> the canId last shown, so a typed id isn't overwritten   # joint -> (deg/s, time of the last drag)
+    speed_pending: dict[int, tuple[int, float]] = {}   # joint -> (value, time of the last drag)
+    speed_keys: dict[int, str] = {}                     # joint -> the setting its Speed slider sets
+    id_seen: dict[int, int] = {}       # joint -> the canId last shown, so a typed id isn't overwritten
+    sweep_pick: set[int] = set()       # joints ticked in the Sweep column (kept when the rows rebuild)
     limits: dict[int, tuple[float, float]] = {}   # joint -> (min, max) its slider was built with
     bridge_text: Callable[[], str] = staticmethod(lambda: "")
 
 
 S = _S()
+
+
+def _cfg(name: str):
+    """A Joints-tab setting of the connected robot's profile (profiles/base.py has the defaults)."""
+    return getattr(profiles.active, name, getattr(profiles.base, name))
 
 
 def init(link: JointLink, bridge_text: Callable[[], str] | None = None) -> None:
@@ -73,13 +84,17 @@ def _bg(fn: Callable[[], str | None]) -> None:
     threading.Thread(target=run, daemon=True).start()
 
 
+def _estop() -> str:
+    warning = S.link.estop()
+    return "E-STOP: every joint off" + (f" - {warning}" if warning else "")
+
+
 def build() -> None:
     """The tab's contents (inside a dpg.tab)."""
     with dpg.group(horizontal=True):
-        dpg.add_button(label="Enable all", callback=lambda: _bg(lambda: S.link.enable(0x3F)))
-        dpg.add_button(label="Disable all", callback=lambda: _bg(lambda: (S.link.disable(0x3F), "torque off")[1]))
-        dpg.add_button(label="E-STOP", tag="jt_estop", width=110,
-                       callback=lambda: _bg(lambda: (S.link.estop(), "E-STOP: every joint off")[1]))
+        dpg.add_button(label="Enable all", callback=lambda: _bg(lambda: S.link.enable()))
+        dpg.add_button(label="Disable all", callback=lambda: _bg(lambda: (S.link.disable(), "torque off")[1]))
+        dpg.add_button(label="E-STOP", tag="jt_estop", width=110, callback=lambda: _bg(_estop))
         dpg.add_button(label="Clear faults", callback=lambda: _bg(lambda: S.link.action("clear")[1]))
         dpg.add_button(label="Home", callback=lambda: _bg(lambda: S.link.action("home")[1]))
         dpg.add_button(label="Start sweep", tag="jt_sweep_start", callback=_on_sweep_start)
@@ -93,9 +108,7 @@ def build() -> None:
                                                                else "✗ Save failed (SD card?)"))
         with dpg.tooltip(dpg.last_item()):
             dpg.add_text("Keep speeds, zeros and every other setting over a reboot")
-        dpg.add_button(label="Scan buses", callback=lambda: _bg(lambda: S.link.action("scan")[1]))
-        with dpg.tooltip(dpg.last_item()):
-            dpg.add_text("List the motors answering on XTC1 and XTC2 (only while every joint is off)")
+        dpg.add_group(tag="jt_extra", horizontal=True)        # the robot's own buttons (profile JOINT_BUTTONS)
         dpg.add_spacer(width=20)
         dpg.add_text("", tag="jt_mode")
     with dpg.theme() as stop_theme:
@@ -106,23 +119,42 @@ def build() -> None:
     dpg.bind_item_theme("jt_estop", stop_theme)
     dpg.add_text("", tag="jt_bridge", color=(150, 150, 150))
     dpg.add_text("", tag="jt_msg", color=(230, 200, 120), wrap=1000)
-    dpg.add_text("", tag="jt_notes", color=(240, 110, 100), wrap=1000)   # why each joint faulted
+    dpg.add_text("", tag="jt_notes", color=(240, 110, 100), wrap=1000)   # why joints are off or faulted
     dpg.add_separator()
     dpg.add_group(tag="jt_rows")
     dpg.add_spacer(height=8)
-    dpg.add_text("Sliders move enabled joints only (the robot clamps to the endpoints and limits speed). "
-                 "Speed = the joint's speed limit (joint.jN.maxVel); acceleration, endpoints, gains and ids are "
-                 "on the Config tab, page 'joint'. Zero = this angle becomes 0 deg. Save to SD keeps both. "
-                 "After a fault every joint's torque is off: Clear faults, then tick Torque again.",
-                 wrap=1000, color=(150, 150, 150))
+    dpg.add_text("", tag="jt_help", wrap=1000, color=(150, 150, 150))
+
+
+def _build_extra_buttons() -> None:
+    dpg.delete_item("jt_extra", children_only=True)
+    for label, command, tip in _cfg("JOINT_BUTTONS"):
+        dpg.add_button(label=label, parent="jt_extra",
+                       callback=lambda s, a, u: _bg(lambda: S.link.action(u)[1]), user_data=command)
+        if tip:
+            with dpg.tooltip(dpg.last_item()):
+                dpg.add_text(tip)
 
 
 def _build_rows(joints: list[dict]) -> None:
     dpg.delete_item("jt_rows", children_only=True)
+    _build_extra_buttons()
+    dpg.set_value("jt_help", _cfg("JOINT_HELP"))
+    speed_keys = _cfg("JOINT_SPEED_KEYS")
+    id_keys = _cfg("JOINT_ID_KEYS")
+    has_torque, has_zero = _cfg("JOINT_TORQUE"), _cfg("JOINT_ZERO")
+    S.speed_keys = {}
+    cols = [("Joint", 145), ("State", 75), ("Torque", 55), ("Sweep", 50), ("Target", 240), ("Speed", 170)]
+    if id_keys:
+        cols.append(("CAN id", 100))
+    cols.append(("Now", 70))
+    if has_torque:
+        cols.append(("N.m / C", 100))
+    if has_zero:
+        cols.append(("", 60))
     with dpg.table(parent="jt_rows", header_row=True, policy=dpg.mvTable_SizingFixedFit,
                    row_background=True, borders_innerH=True):
-        for label, w in (("Joint", 145), ("State", 75), ("Torque", 55), ("Sweep", 50), ("Target (deg)", 240),
-                         ("Speed (deg/s)", 170), ("CAN id", 100), ("Angle", 70), ("N.m / C", 100), ("", 60)):
+        for label, w in cols:
             dpg.add_table_column(label=label, init_width_or_weight=w, width_fixed=True)
         for j in joints:
             n = j["n"]
@@ -138,28 +170,35 @@ def _build_rows(joints: list[dict]) -> None:
                 dpg.add_slider_float(tag=f"jt_slider_{n}", min_value=lo, max_value=hi,
                                      default_value=min(hi, max(lo, float(j["pos"]))), width=230,
                                      format="%.1f", callback=_on_slider, user_data=n, clamped=True)
-                _S.limits[n] = (lo, hi)
-                sp = S.link.param(f"joint.j{n}.maxVel") if S.link else None
+                S.limits[n] = (lo, hi)
+                key = speed_keys.get(n)
+                sp = S.link.param(key) if S.link and key else None
                 if sp is None:
                     dpg.add_text("-")
                 else:
+                    S.speed_keys[n] = key
                     dpg.add_slider_int(tag=f"jt_speed_{n}", min_value=max(1, sp[1]), max_value=sp[2],
                                        default_value=sp[0], width=160, clamped=True,
                                        callback=_on_speed, user_data=n)
-                cid = S.link.param(f"joint.j{n}.canId") if S.link else None
-                with dpg.group(horizontal=True):
-                    dpg.add_input_int(tag=f"jt_id_{n}", default_value=cid[0] if cid else 0, width=45, step=0,
-                                      min_value=1, max_value=126, min_clamped=True, max_clamped=True)
-                    dpg.add_button(label="Set", tag=f"jt_setid_{n}", user_data=n, callback=_on_set_id)
-                with dpg.tooltip(f"jt_setid_{n}"):
-                    dpg.add_text("Give this joint's motor the CAN id in the box (RobStride, torque off).\n"
-                                 "The motor keeps it; Save to SD so CanBench does too.\n"
-                                 "Only one factory-new (id 127) motor on a bus at a time.")
+                    with dpg.tooltip(dpg.last_item()):
+                        dpg.add_text(key)
+                if id_keys:
+                    cid = S.link.param(id_keys[n]) if S.link and n in id_keys else None
+                    with dpg.group(horizontal=True):
+                        dpg.add_input_int(tag=f"jt_id_{n}", default_value=cid[0] if cid else 0, width=45, step=0,
+                                          min_value=1, max_value=126, min_clamped=True, max_clamped=True)
+                        dpg.add_button(label="Set", tag=f"jt_setid_{n}", user_data=n, callback=_on_set_id)
+                    with dpg.tooltip(f"jt_setid_{n}"):
+                        dpg.add_text("Give this joint's motor the CAN id in the box (RobStride, every joint's torque off).\n"
+                                     "The motor keeps it; Save to SD so CanBench does too.\n"
+                                     "Only one factory-new (id 127) motor on a bus at a time.")
                 dpg.add_text("-", tag=f"jt_pos_{n}")
-                dpg.add_text("-", tag=f"jt_tq_{n}")
-                dpg.add_button(label="Zero", tag=f"jt_zero_{n}", user_data=n,
-                               callback=lambda s, a, u: _bg(lambda: f"J{u} zero = {S.link.zero(u):.1f} deg "
-                                                                    "(motor); Save to SD to keep it"))
+                if has_torque:
+                    dpg.add_text("-", tag=f"jt_tq_{n}")
+                if has_zero:
+                    dpg.add_button(label="Zero", tag=f"jt_zero_{n}", user_data=n,
+                                   callback=lambda s, a, u: _bg(lambda: f"J{u} zero = {S.link.zero(u):.1f} deg "
+                                                                        "(motor); Save to SD to keep it"))
 
 
 def _on_torque(sender, app_data, user_data) -> None:
@@ -181,8 +220,9 @@ def _send_speeds() -> None:
         if now - t < 0.3:
             continue
         del S.speed_pending[n]
-        _bg(lambda n=n, v=v: f"J{n} speed {S.link.set_param(f'joint.j{n}.maxVel', v)} deg/s "
-                             "(Save to SD to keep it)")
+        key = S.speed_keys.get(n)
+        if key:
+            _bg(lambda n=n, v=v, key=key: f"J{n} speed {S.link.set_param(key, v)} ({key}; Save to SD to keep it)")
 
 
 def _on_sweep_pick(sender, app_data, user_data) -> None:
@@ -210,11 +250,12 @@ def _on_sweep_start(sender=None, app_data=None, user_data=None) -> None:
 def _on_set_id(sender, app_data, user_data) -> None:
     n = int(user_data)
     new = int(dpg.get_value(f"jt_id_{n}"))
+    key = _cfg("JOINT_ID_KEYS").get(n)
 
     def run() -> str:
         ok, msg = S.link.action(f"setid:{n},{new}")
-        if ok:
-            S.link.read_param(f"joint.j{n}.canId")     # the robot changed it: refresh the cache
+        if ok and key:
+            S.link.read_param(key)     # the robot changed it: refresh the cache
         return msg if ok else f"✗ {msg}"
     _bg(run)
 
@@ -226,6 +267,18 @@ def _on_slider(sender, app_data, user_data) -> None:
     lo, hi = S.limits.get(n, (-1e9, 1e9))
     deg[n - 1] = min(hi, max(lo, float(app_data)))     # Ctrl+click can type any number: keep it inside
     S.link.set_targets(deg)
+
+
+def notes_text(joints: list[dict]) -> str:
+    """Each joint's note (why it is off or faulted), joints with the same note on one line:
+    'J1, J2, J3: not calibrated...   ·   J8 FAULT: lifter fault...'."""
+    groups: dict[str, list[int]] = {}
+    for j in joints:
+        if j.get("note"):
+            text = ("FAULT: " if j["state"] == 4 else "") + j["note"]
+            groups.setdefault(text, []).append(j["n"])
+    return "   ·   ".join(", ".join(f"J{n}" for n in ns) + f" {text}" if len(ns) == 1 else
+                          ", ".join(f"J{n}" for n in ns) + f": {text}" for text, ns in groups.items())
 
 
 def update() -> None:
@@ -249,15 +302,16 @@ def update() -> None:
         dpg.set_value("jt_mode", "not connected")
         return
     joints = snap["joints"]
-    shape = "|".join(f"{j['n']}{j['label']}{j['min']}{j['max']}" for j in joints)
+    shape = profiles.active.NAME + "|" + "|".join(f"{j['n']}{j['label']}{j['min']}{j['max']}" for j in joints)
     if shape != S.shape:
         _build_rows(joints)
         S.shape = shape
     age = snap["telemetryAge"]
     dpg.set_value("jt_mode", f"Mode: {snap['modeName'].upper()}" + ("" if age is not None and age < 1.0
                                                                   else "   (no telemetry: Dashboard > Apply)"))
-    notes = [f"J{j['n']} {'FAULT: ' if j['state'] == 4 else ''}{j['note']}" for j in joints if j.get("note")]
-    dpg.set_value("jt_notes", "   ·   ".join(notes))
+    dpg.set_value("jt_notes", notes_text(joints))
+    id_keys = _cfg("JOINT_ID_KEYS")
+    any_on = any(k["enabled"] for k in joints)       # setid needs every joint off
     for j in joints:
         n = j["n"]
         if not dpg.does_item_exist(f"jt_state_{n}"):
@@ -267,28 +321,31 @@ def update() -> None:
         dpg.set_value(f"jt_on_{n}", bool(j["enabled"]))
         usable = j["state"] in (2, 3)
         dpg.configure_item(f"jt_on_{n}", enabled=usable or j["enabled"])
-        dpg.configure_item(f"jt_zero_{n}", enabled=j["state"] in (2, 3))
+        if dpg.does_item_exist(f"jt_zero_{n}"):
+            dpg.configure_item(f"jt_zero_{n}", enabled=j["state"] in (2, 3))
         dpg.set_value(f"jt_pos_{n}", f"{j['pos']:7.1f}")
-        tq = "-" if j["torque"] is None else f"{j['torque']:+.2f}"
-        tc = "" if j["temp"] is None else f" / {j['temp']:.0f}"
-        dpg.set_value(f"jt_tq_{n}", tq + tc)
+        if dpg.does_item_exist(f"jt_tq_{n}"):
+            tq = "-" if j["torque"] is None else f"{j['torque']:+.2f}"
+            tc = "" if j["temp"] is None else f" / {j['temp']:.0f}"
+            dpg.set_value(f"jt_tq_{n}", tq + tc)
         slider = f"jt_slider_{n}"
         if not j["enabled"] and not dpg.is_item_active(slider):
             lo, hi = S.limits.get(n, (float(j["min"]), float(j["max"])))
             dpg.set_value(slider, min(hi, max(lo, float(j["pos"]))))   # off: follow the real joint
         idbox = f"jt_id_{n}"
-        if dpg.does_item_exist(idbox):
-            proto = S.link.param(f"joint.j{n}.protocol")
-            dpg.configure_item(f"jt_setid_{n}", enabled=bool(proto and proto[0] == 1 and j["state"] == 2))
-            cid = S.link.param(f"joint.j{n}.canId")
+        if dpg.does_item_exist(idbox) and n in id_keys:
+            proto = S.link.param(f"joint.j{n}.protocol")       # CanBench: setid is RobStride only
+            dpg.configure_item(f"jt_setid_{n}", enabled=bool(proto and proto[0] == 1 and j["state"] == 2 and not any_on))
+            cid = S.link.param(id_keys[n])
             # follow the robot only when its id changed (Config tab, a Set): never over a typed id
             if (cid is not None and not dpg.is_item_active(idbox) and dpg.get_value(idbox) != cid[0]
                     and S.id_seen.get(n) != cid[0]):
-                dpg.set_value(idbox, cid[0])          # follow the robot (Config tab, a Set elsewhere)
+                dpg.set_value(idbox, cid[0])
             if cid is not None:
                 S.id_seen[n] = cid[0]
         spd = f"jt_speed_{n}"
-        if dpg.does_item_exist(spd) and n not in S.speed_pending and not dpg.is_item_active(spd):
-            sp = S.link.param(f"joint.j{n}.maxVel")       # changed on the Config tab: follow it
+        key = S.speed_keys.get(n)
+        if key and dpg.does_item_exist(spd) and n not in S.speed_pending and not dpg.is_item_active(spd):
+            sp = S.link.param(key)                         # changed on the Config tab: follow it
             if sp is not None and dpg.get_value(spd) != sp[0]:
                 dpg.set_value(spd, sp[0])

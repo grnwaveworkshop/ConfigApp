@@ -20,3 +20,11 @@ MODE_NAMES: dict[int, str] = {0: "IDLE", 1: "MANUAL", 2: "CONTROL", 3: "AUTO"}
 
 # Default Dashboard Controls (action commands, needs firmware with <KA>); see orchestron.py
 DASHBOARD_CONTROLS: list[str] = []
+
+# Joints tab (joints_page.py), for a profile with JOINTS (a robot that answers <KJ>). Defaults:
+JOINT_SPEED_KEYS: dict[int, str] = {}           # joint -> the setting its Speed slider sets
+JOINT_ID_KEYS: dict[int, str] = {}              # joint -> its CAN id setting: the CAN id + Set column
+JOINT_TORQUE = False                            # telemetry t#/c#: the N.m / C column
+JOINT_ZERO = False                              # <KJZ>: the Zero column
+JOINT_BUTTONS: list[tuple[str, str, str]] = []  # (label, action, tooltip): more buttons above the table
+JOINT_HELP = "Sliders move enabled joints only (the robot clamps them to its endpoints)."

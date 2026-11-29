@@ -231,6 +231,23 @@ class JointLinkAndBridgeTest(unittest.TestCase):
         time.sleep(0.5)
         self.assertAlmostEqual(self.bot.joint(1).goal, here, delta=1.0)
 
+    def test_keepalive_does_not_undo_home_or_zero(self) -> None:
+        # A slider target, then Home: the keep-alive must not drag J1 back to the old target
+        self.link.enable(1)
+        self.link.set_targets([20.0, None, None, None, None, None])
+        self.assertTrue(wait_for(lambda: abs(self.bot.joint(1).goal - 20.0) < 0.05))
+        ok, _msg = self.link.action("home")
+        self.assertTrue(ok)
+        home = self.bot.joint(1).home
+        time.sleep(0.6)                                          # three keep-alive periods
+        self.assertAlmostEqual(self.bot.joint(1).goal, home, delta=0.05)
+        # A slider target, then Zero: the old target (old frame) must not be resent either
+        self.link.set_targets([10.0, None, None, None, None, None])
+        self.assertTrue(wait_for(lambda: abs(self.bot.joint(1).pos - 10.0) < 0.5, timeout=3.0))
+        self.link.zero(1)
+        time.sleep(0.6)
+        self.assertAlmostEqual(self.bot.joint(1).goal, 0.0, delta=0.5)
+
     def test_bridge_state_and_targets(self) -> None:
         code, s, _ = self._req("/api/state")
         self.assertEqual(code, 200)

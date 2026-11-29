@@ -1,14 +1,14 @@
-"""Web bridge: lets a browser page drive a connected CanBench's joints.
+"""Web bridge: lets a browser page drive a connected robot's joints (CanBench, RX-80B 2.10.0+).
 
 A small HTTP server on 127.0.0.1 (never the network) that
   - serves a page at /: the robot-lamp configurator (--page), or the built-in web/bridge.html
-    test page with six sliders when no page is given,
+    test page with a slider per joint when no page is given,
   - answers a JSON API that the page calls:
         GET  /api/state                      -> JointLink.snapshot() (+ "bridge" info)
         POST /api/targets {"deg": [a,...,f]}  -> goals in joint degrees, null = leave that joint
-        POST /api/enable  {"mask": 63}        -> {"ok", "msg"}
-        POST /api/disable {"mask": 63}
-        POST /api/estop
+        POST /api/enable  {"mask": 63}        -> {"ok", "msg"}; no mask = every joint
+        POST /api/disable {"mask": 63}        -> no mask = every joint
+        POST /api/estop                       -> {"ok", "msg"}: msg = the robot's warning, if any
         POST /api/zero    {"joint": 2}
         POST /api/action  {"command": "home"}
 Serving the page from here keeps page and API on one origin, so no browser rule (mixed content,
@@ -157,15 +157,15 @@ class _Handler(BaseHTTPRequestHandler):
                     vals.append(float(d) if isinstance(d, (int, float)) and d == d else None)
                 link.set_targets(vals)
                 return self._json(HTTPStatus.OK, {"ok": True})
-            if path == "/api/enable":
-                msg = link.enable(int(body.get("mask", 0x3F)) & 0x3F)
+            if path == "/api/enable":            # no mask: every joint (JointLink keeps the robot's bits)
+                msg = link.enable(int(body["mask"]) if "mask" in body else None)
                 return self._json(HTTPStatus.OK, {"ok": True, "msg": msg})
             if path == "/api/disable":
-                link.disable(int(body.get("mask", 0x3F)) & 0x3F)
+                link.disable(int(body["mask"]) if "mask" in body else None)
                 return self._json(HTTPStatus.OK, {"ok": True})
             if path == "/api/estop":
-                link.estop()
-                return self._json(HTTPStatus.OK, {"ok": True})
+                warning = link.estop()
+                return self._json(HTTPStatus.OK, {"ok": True, "msg": warning})
             if path == "/api/zero":
                 z = link.zero(int(body.get("joint", 0)))
                 return self._json(HTTPStatus.OK, {"ok": True, "zero": z})

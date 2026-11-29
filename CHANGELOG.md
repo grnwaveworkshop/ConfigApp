@@ -10,6 +10,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-11-28
+
+The Joints tab for RX-80B (Bob, firmware 2.10.0+), and for any robot that answers `<KJ>`.
+
+### Added
+- **RX-80B joints:** the profile has `JOINTS = 10` (head pitch, roll, yaw, three rings, visor, lifter,
+  elbow, wrist), the joint telemetry groups (0x10 `p1`-`p10`, 0x20 goals and states), a Dashboard
+  layout, and streams on connect. The Joints tab shows a Speed slider per `jog.*` setting and a
+  **Calibrate** button (Bob's RC home-switch homing, IDLE only); no CAN id, torque or Zero columns.
+- **`sim_rx80b.py`:** a pretend Bob that answers like RX-80B 2.10.0 (modes, the pitch/roll pair,
+  calibration gate, host timeout, sweep, E-STOP warning). `py bridge.py --sim rx80b` runs the web
+  bridge against it. Tests in `tests/test_rx80b.py`.
+- E-STOP shows the robot's warning, if it sends one (RX-80B: the RC mode switch takes Bob back).
+  `RobotClient.joint_estop()` and `JointLink.estop()` return it; the bridge's `/api/estop` too.
+
+### Changed
+- **The Joints tab follows the robot's profile** (`JOINT_*` in `profiles/base.py`): which setting
+  each Speed slider sets, whether there are CAN id, N.m / C and Zero columns, extra buttons
+  (CanBench: Scan buses; RX-80B: Calibrate) and the help line. The column "Angle" is now "Now".
+- **Any joint count:** JointLink's "all" is the robot's own (`all_mask`, from `<KJ>`), not six.
+  Enable all, Disable all, the bridge's `/api/enable` and `/api/disable` without a mask, and the
+  test page use it. Mode names come from the profile for robots other than CanBench.
+- Joint notes with the same text share one line ("J1, J2, J3: not calibrated...").
+- Enable, disable and E-STOP wait up to 3 s: RX-80B changes operating mode on them.
+
+## [0.18.1] - 2026-11-28
+
+Fixes from an independent code review.
+
+### Fixed
+- **Home, Zero and actions were undone by the keep-alive:** JointLink resent the last slider pose
+  every 0.2 s, so after any slider move a joint went back to it after Home, a sweep started from
+  the Actions tab or the web bridge was cancelled, and after Zero the old target (old frame) moved
+  the joint. zero() and every action that changes what the joints do now drop the pose.
+- **Start sweep could lose joints to a keep-alive already in flight:** the pose is now dropped
+  and the action sent under the same lock the keep-alive sends with.
+- **Set (CAN id) needs every joint's torque off**, matching CanBench 0.4.0's `setid`;
+  SimCanBench too.
+
 ## [0.18.0] - 2026-11-28
 
 ### Added
