@@ -29,8 +29,10 @@ All notable changes to this project will be documented in this file.
   firmware's protocol, reading its keys from `../CanBench/src/ConfigParams.def`. `bridge.py --sim`.
 
 ### Changed (bench, 2026-11-28)
-- Joints tab: a Note column shows why a joint faulted (or its last fault, kept through Clear
-  faults), from the new `<KJ#>` note field; the table is fetched again as soon as a joint's state
+- Joints tab: a speed slider per joint (`joint.jN.maxVel`, sent once it rests 0.3 s; follows the
+  Config tab) and a Save to SD button. A red line above the table shows why each joint faulted
+  (or its last fault, kept through Clear faults), from the new `<KJ#>` note field (a column was
+  off-screen in a normal-width window); the table is fetched again as soon as a joint's state
   changes, so the note appears at once. The target sliders clamp to the joint's endpoints, Ctrl+click
   typing included, and a disabled joint's slider stays inside them while it follows the real joint.
 

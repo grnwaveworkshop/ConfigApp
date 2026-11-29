@@ -177,6 +177,21 @@ class JointLink:
         self._wake.set()
         return ok, msg
 
+    def param(self, key: str) -> tuple[int, int, int] | None:
+        """(value, min, max) of a setting as last read or set, raw firmware units; None if unknown."""
+        with self._lock:
+            bot = self._bot
+        p = bot.params.get(key) if bot is not None else None
+        return None if p is None else (p.value, p.vmin, p.vmax)
+
+    def set_param(self, key: str, value: int) -> int:
+        """<KS> one setting (RAM); returns what the robot took."""
+        return self._need().set(key, int(value))
+
+    def save(self) -> bool:
+        """<KW>: write config.ini to the SD card."""
+        return self._need().save()
+
     def _need(self) -> RobotClient:
         with self._lock:
             bot = self._bot
