@@ -84,6 +84,8 @@ class _Joint:
     goal: float = 0.0
     enabled: bool = False
     faulted: bool = False
+    why: str = ""           # the fault reason; kept as last_fault through clear (like the firmware)
+    last_fault: str = ""
 
 
 @dataclass
@@ -330,7 +332,8 @@ class SimCanBench(Transport):
             lo, hi = self.limits(k)
             J = self.j[k]
             return self._reply(f"KJ{k},{self.label(k)},{self.state(k)},{round(J.pos * 10)},"
-                               f"{round(lo * 10)},{round(hi * 10)},{self._get(k, 'home')},{round(J.goal * 10)}")
+                               f"{round(lo * 10)},{round(hi * 10)},{self._get(k, 'home')},{round(J.goal * 10)},"
+                               f"{J.why if J.faulted else (('last fault: ' + J.last_fault) if J.last_fault else '')}")
         sub, args = rest[0], rest[1:].lstrip(",")
         if sub == "P":
             fields = rest[2:].split(",") if rest.startswith("P,") else []
@@ -425,9 +428,10 @@ class SimCanBench(Transport):
         return False, "unknown action"
 
     # -- test helpers --------------------------------------------------------- #
-    def fault(self, j: int) -> None:
+    def fault(self, j: int, why: str = "test fault") -> None:
         with self._lock:
             self.j[j].faulted = True
+            self.j[j].why = self.j[j].last_fault = why
             if any(self.j[k].enabled for k in range(1, JOINTS + 1)):
                 for k in range(1, JOINTS + 1):
                     self.j[k].enabled = False

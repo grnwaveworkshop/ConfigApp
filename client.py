@@ -184,13 +184,15 @@ class RobotClient:
         return int(args[0]), int(args[1]), int(args[2])
 
     def joint(self, n: int) -> JointInfo:
-        """<KJ#> -> one joint's label, state, angle, endpoints, home and goal (degrees)."""
+        """<KJ#> -> one joint's label, state, angle, endpoints, home, goal (degrees) and note (why it
+        faulted, or its last fault; older firmware sends none)."""
         tag, args = split_frame(self.proto.request(f"{CATEGORY}J{n}"))
         if tag != f"{CATEGORY}J{n}" or len(args) < 7:
             raise ProtocolError(f"joint {n}: {tag},{args}")
         return JointInfo(n=n, label=args[0], state=int(args[1]), pos=int(args[2]) / 10.0,
                          vmin=int(args[3]) / 10.0, vmax=int(args[4]) / 10.0,
-                         home=int(args[5]) / 10.0, goal=int(args[6]) / 10.0)
+                         home=int(args[5]) / 10.0, goal=int(args[6]) / 10.0,
+                         note=",".join(args[7:]).strip())
 
     def joint_targets(self, degrees: list[float | None]) -> int:
         """<KJP,...> - goals in degrees for J1..Jn (None = leave that joint alone). Returns the

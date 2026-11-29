@@ -97,6 +97,15 @@ class CanBenchClientTest(unittest.TestCase):
         self.assertEqual(fr.mode_name, "IDLE")
         self.assertEqual(int(fr.get("st1")), 2)
 
+    def test_fault_note_kept_through_clear(self) -> None:
+        self.assertEqual(self.bot.joint(2).note, "")
+        self.sim.fault(2, "overtravel: past an endpoint")
+        j2 = self.bot.joint(2)
+        self.assertEqual((j2.state, j2.note), (4, "overtravel: past an endpoint"))
+        self.bot.run_action("clear")
+        j2 = self.bot.joint(2)
+        self.assertEqual((j2.state, j2.note), (2, "last fault: overtravel: past an endpoint"))
+
     def test_actions(self) -> None:
         cmds = [c for _g, _l, c in self.bot.actions()]
         self.assertIn("estop", cmds)

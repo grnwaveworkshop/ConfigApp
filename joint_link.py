@@ -46,6 +46,7 @@ class JointLink:
         self._frame: TelemetryFrame | None = None
         self._frame_t = 0.0
         self._table_t = 0.0
+        self._states: tuple[int, ...] = ()
         self._on_status = on_status or (lambda _m: None)
         self.last_error = ""
         self.targets_sent = 0
@@ -93,6 +94,12 @@ class JointLink:
             self._frame = fr
             self._frame_t = time.time()
             self._mode = int(fr.raw.get("mode", self._mode))
+            states = tuple(int(fr.raw.get(f"st{k}", -1)) for k in range(1, self._count + 1))
+            changed = states != self._states
+            self._states = states
+        if changed:                 # a fault or a state change: fetch the table (its notes) now
+            self._table_t = 0.0
+            self._wake.set()
 
     def refresh_table(self) -> None:
         with self._lock:
@@ -188,6 +195,7 @@ class JointLink:
         for r in rows:
             j = {"n": r.n, "label": r.label, "state": r.state, "stateName": STATES.get(r.state, "?"),
                  "pos": r.pos, "sp": r.goal, "goal": r.goal, "min": r.vmin, "max": r.vmax, "home": r.home,
+                 "note": r.note,
                  "torque": None, "temp": None}
             if fr is not None and age is not None and age < 1.0:
                 raw = fr.raw

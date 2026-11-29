@@ -5,7 +5,7 @@ through the JointLink the app owns, which the web bridge (webbridge.py) shares -
 here and the configurator in a browser drive the same robot, and both show the same state.
 
 Rows: label | state | Torque checkbox | target slider (the joint's endpoints) | measured angle |
-torque and temperature | Zero.
+torque and temperature | Zero | note (why it faulted, or its last fault: kept through Clear).
 - A slider sends targets only to an enabled joint (the robot ignores the rest), at most 25 a
   second (JointLink coalesces). While a joint is off its slider follows the real joint, so
   switching torque on never starts with a jump (the robot also starts from where it is).
@@ -36,6 +36,7 @@ class _S:
     msg = ""
     msg_new = False
     next_refresh = 0.0
+    limits: dict[int, tuple[float, float]] = {}   # joint -> (min, max) its slider was built with
     bridge_text: Callable[[], str] = staticmethod(lambda: "")
 
 
@@ -100,7 +101,7 @@ def _build_rows(joints: list[dict]) -> None:
     with dpg.table(parent="jt_rows", header_row=True, policy=dpg.mvTable_SizingFixedFit,
                    row_background=True, borders_innerH=True):
         for label, w in (("Joint", 150), ("State", 80), ("Torque", 60), ("Target (deg)", 380),
-                         ("Angle", 70), ("N.m / C", 110), ("", 60)):
+                         ("Angle", 70), ("N.m / C", 110), ("", 60), ("Note", 320)):
             dpg.add_table_column(label=label, init_width_or_weight=w, width_fixed=True)
         for j in joints:
             n = j["n"]
@@ -113,12 +114,14 @@ def _build_rows(joints: list[dict]) -> None:
                     hi = lo + 0.1
                 dpg.add_slider_float(tag=f"jt_slider_{n}", min_value=lo, max_value=hi,
                                      default_value=min(hi, max(lo, float(j["pos"]))), width=370,
-                                     format="%.1f", callback=_on_slider, user_data=n)
+                                     format="%.1f", callback=_on_slider, user_data=n, clamped=True)
+                _S.limits[n] = (lo, hi)
                 dpg.add_text("-", tag=f"jt_pos_{n}")
                 dpg.add_text("-", tag=f"jt_tq_{n}")
                 dpg.add_button(label="Zero", tag=f"jt_zero_{n}", user_data=n,
                                callback=lambda s, a, u: _bg(lambda: f"J{u} zero = {S.link.zero(u):.1f} deg "
                                                                     "(motor); Save to SD to keep it"))
+                dpg.add_text("", tag=f"jt_note_{n}", wrap=310)
 
 
 def _on_torque(sender, app_data, user_data) -> None:
@@ -133,7 +136,8 @@ def _on_slider(sender, app_data, user_data) -> None:
     n = int(user_data)
     snap_count = S.link.snapshot()["count"] if S.link else 0
     deg: list[float | None] = [None] * max(snap_count, n)
-    deg[n - 1] = float(app_data)
+    lo, hi = S.limits.get(n, (-1e9, 1e9))
+    deg[n - 1] = min(hi, max(lo, float(app_data)))     # Ctrl+click can type any number: keep it inside
     S.link.set_targets(deg)
 
 
@@ -178,6 +182,10 @@ def update() -> None:
         tq = "-" if j["torque"] is None else f"{j['torque']:+.2f}"
         tc = "" if j["temp"] is None else f" / {j['temp']:.0f}"
         dpg.set_value(f"jt_tq_{n}", tq + tc)
+        note = j.get("note", "")
+        dpg.set_value(f"jt_note_{n}", note)
+        dpg.configure_item(f"jt_note_{n}", color=(240, 90, 90) if j["state"] in (4, 5) else (160, 160, 160))
         slider = f"jt_slider_{n}"
         if not j["enabled"] and not dpg.is_item_active(slider):
-            dpg.set_value(slider, float(j["pos"]))      # off: follow the real joint
+            lo, hi = S.limits.get(n, (float(j["min"]), float(j["max"])))
+            dpg.set_value(slider, min(hi, max(lo, float(j["pos"]))))   # off: follow the real joint

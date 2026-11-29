@@ -28,10 +28,16 @@ All notable changes to this project will be documented in this file.
 - `sim_canbench.SimCanBench`: a pretend CanBench (six simulated joints) that answers the
   firmware's protocol, reading its keys from `../CanBench/src/ConfigParams.def`. `bridge.py --sim`.
 
+### Changed (bench, 2026-11-28)
+- Joints tab: a Note column shows why a joint faulted (or its last fault, kept through Clear
+  faults), from the new `<KJ#>` note field; the table is fetched again as soon as a joint's state
+  changes, so the note appears at once. The target sliders clamp to the joint's endpoints, Ctrl+click
+  typing included, and a disabled joint's slider stays inside them while it follows the real joint.
+
 ### Tests
 - `test_canbench`: detection order, the joint table, enable, clamp and move, targets ignored while
   disabled, the "why" of a refused enable, zero, telemetry decoding, actions, JointLink snapshot and
-  coalescing, the keep-alive finishing a long move, enable dropping the old pose, and the bridge
+  coalescing, the fault note kept through clear, the keep-alive finishing a long move, enable dropping the old pose, and the bridge
   (state, targets, e-stop, other origins refused, the test page).
 
 ## [0.15.2] - 2026-11-01

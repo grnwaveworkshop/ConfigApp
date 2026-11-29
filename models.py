@@ -146,3 +146,4 @@ class JointInfo:
     vmax: float
     home: float
     goal: float
+    note: str = ""          # fault / bad-config reason, else "last fault: ..." (CanBench 0.1.0+ after 2026-11-28)
