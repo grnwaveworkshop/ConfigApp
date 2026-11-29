@@ -184,6 +184,10 @@ class JointLink:
         p = bot.params.get(key) if bot is not None else None
         return None if p is None else (p.value, p.vmin, p.vmax)
 
+    def read_param(self, key: str) -> int:
+        """<KG> one setting, refreshing the cached value (the robot changed it itself, e.g. setid)."""
+        return self._need().get(key)
+
     def set_param(self, key: str, value: int) -> int:
         """<KS> one setting (RAM); returns what the robot took."""
         return self._need().set(key, int(value))

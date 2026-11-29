@@ -106,6 +106,21 @@ class CanBenchClientTest(unittest.TestCase):
         j2 = self.bot.joint(2)
         self.assertEqual((j2.state, j2.note), (2, "last fault: overtravel: past an endpoint"))
 
+    def test_setid_like_the_firmware(self) -> None:
+        ok, msg = self.bot.run_action("setid:2,5")
+        self.assertFalse(ok)
+        self.assertIn("not a RobStride joint", msg)          # sim joints are protocol 9
+        self.bot.set("joint.j2.protocol", 1)
+        self.bot.set("joint.j3.protocol", 1)
+        self.bot.set("joint.j3.bus", self.bot.get("joint.j2.bus"))
+        self.bot.set("joint.j3.canId", 5)
+        ok, msg = self.bot.run_action("setid:2,5")
+        self.assertFalse(ok)
+        self.assertIn("J3 already uses id 5", msg)
+        ok, msg = self.bot.run_action("setid:2,20")
+        self.assertTrue(ok, msg)
+        self.assertEqual(self.bot.get("joint.j2.canId"), 20)
+
     def test_actions(self) -> None:
         cmds = [c for _g, _l, c in self.bot.actions()]
         self.assertIn("estop", cmds)

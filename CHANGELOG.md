@@ -29,6 +29,8 @@ All notable changes to this project will be documented in this file.
   firmware's protocol, reading its keys from `../CanBench/src/ConfigParams.def`. `bridge.py --sim`.
 
 ### Changed (bench, 2026-11-28)
+- Joints tab: a CAN id box and Set button per joint (runs `setid:N,ID`; RobStride, torque off; the
+  box follows the robot's `canId`). SimCanBench answers `setid` like the firmware.
 - Joints tab: a speed slider per joint (`joint.jN.maxVel`, sent once it rests 0.3 s; follows the
   Config tab) and a Save to SD button. A red line above the table shows why each joint faulted
   (or its last fault, kept through Clear faults), from the new `<KJ#>` note field (a column was

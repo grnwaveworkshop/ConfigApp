@@ -421,6 +421,23 @@ class SimCanBench(Transport):
                     took |= 1 << (k - 1)
             self._streaming = False
             return bool(took), f"homing mask {took}" if took else "no joint enabled"
+        m = re.match(r"setid:(\d),(\d+)$", cmd)
+        if m:                                  # as the firmware's Joints::SetMotorId
+            k, new = int(m.group(1)), int(m.group(2))
+            if not 1 <= k <= JOINTS or not self.used(k) or self._get(k, "protocol") != 1:
+                return False, f"J{k} is not a RobStride joint"
+            if self.j[k].enabled:
+                return False, f"J{k}: switch its torque off first"
+            if not 1 <= new <= 126:
+                return False, "new id must be 1-126"
+            old = self._get(k, "canId")
+            if new == old:
+                return False, f"J{k}'s motor already has id {new}"
+            for o in range(1, JOINTS + 1):
+                if o != k and self.used(o) and self._get(o, "bus") == self._get(k, "bus") and self._get(o, "canId") == new:
+                    return False, f"J{o} already uses id {new} on that bus"
+            self._set_key(f"joint.j{k}.canId", new)
+            return True, f"J{k} motor id {old} changed to {new} (the motor keeps it); Save to SD so CanBench does too"
         if cmd == "scan":
             return True, "XTC1: nothing | XTC2: nothing (simulated joints only)"
         if cmd == "status":
