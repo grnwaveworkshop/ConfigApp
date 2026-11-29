@@ -19,6 +19,9 @@ each joint's note (why it is off or faulted), joints with the same note on one l
   switching torque on never starts with a jump (the robot also starts from where it is).
 - Torque on / off, the buttons and Zero run on a short-lived thread: a robot that doesn't answer
   must not freeze the window.
+- Takes (takes.py): Record keeps every joint's angle until Stop (torque off: move the arm by
+  hand), saved as takes/<robot>/REC_NNN.csv in Orchestron's take format. Play moves the joints with
+  torque on to the take's first pose, then plays it; Speed plays it slower.
 """
 from __future__ import annotations
 
@@ -29,6 +32,7 @@ from collections.abc import Callable
 import dearpygui.dearpygui as dpg
 
 import profiles
+import takes
 from joint_link import JointLink
 from protocol import ProtocolError
 
@@ -51,6 +55,12 @@ class _S:
     sweep_pick: set[int] = set()       # joints ticked in the Sweep column (kept when the rows rebuild)
     limits: dict[int, tuple[float, float]] = {}   # joint -> (min, max) its slider was built with
     bridge_text: Callable[[], str] = staticmethod(lambda: "")
+    recorder: takes.TakeRecorder | None = None
+    player: takes.TakePlayer | None = None
+    takes_shown: list[str] = []        # file names in the take list, newest first
+    takes_dirty = True                 # re-read the takes folder on the next refresh
+    take_info = ""                     # the picked take: length, frames, fastest joint
+    saving = False                     # a take is being written (one save at a time)
 
 
 S = _S()
@@ -63,6 +73,8 @@ def _cfg(name: str):
 
 def init(link: JointLink, bridge_text: Callable[[], str] | None = None) -> None:
     S.link = link
+    S.recorder = takes.TakeRecorder(link)
+    S.player = takes.TakePlayer(link)
     if bridge_text:
         S.bridge_text = bridge_text
 
@@ -85,6 +97,8 @@ def _bg(fn: Callable[[], str | None]) -> None:
 
 
 def _estop() -> str:
+    if S.player:
+        S.player.stop()
     warning = S.link.estop()
     return "E-STOP: every joint off" + (f" - {warning}" if warning else "")
 
@@ -117,6 +131,27 @@ def build() -> None:
             dpg.add_theme_color(dpg.mvThemeCol_ButtonHovered, (205, 50, 50))
             dpg.add_theme_color(dpg.mvThemeCol_ButtonActive, (230, 60, 60))
     dpg.bind_item_theme("jt_estop", stop_theme)
+    with dpg.group(horizontal=True):
+        dpg.add_text("Takes:", color=(160, 160, 160))
+        dpg.add_button(label="Record", tag="jt_rec", callback=lambda: _bg(_record_start))
+        with dpg.tooltip(dpg.last_item()):
+            dpg.add_text("Keeps every joint's angle until Stop. With torque off, move the arm by hand\n"
+                         "(hold it up: nothing carries its weight). Saved as takes/<robot>/REC_NNN.csv.")
+        dpg.add_button(label="Stop", tag="jt_rec_stop", callback=_on_record_stop)
+        dpg.add_spacer(width=14)
+        dpg.add_combo([], tag="jt_take", width=140, callback=_on_take_pick)
+        dpg.add_button(label="Refresh", callback=_mark_takes_dirty)
+        dpg.add_text("Speed")
+        dpg.add_slider_float(tag="jt_play_speed", min_value=0.25, max_value=1.0, default_value=1.0,
+                             width=100, format="%.2fx", clamped=True)
+        dpg.add_button(label="Play", tag="jt_play", callback=lambda: _bg(_play))
+        with dpg.tooltip(dpg.last_item()):
+            dpg.add_text("The joints with torque on move to the take's first pose (slowly), then follow it.\n"
+                         "Joints with torque off are left alone. Each joint keeps its own speed limit.\n"
+                         "Stop playing, Disable or E-STOP end it.")
+        dpg.add_button(label="Stop playing", callback=lambda: S.player and S.player.stop())
+        dpg.add_button(label="Folder", callback=lambda: takes.open_folder(takes.takes_dir()))
+    dpg.add_text("", tag="jt_take_status", color=(150, 200, 255), wrap=1000)
     dpg.add_text("", tag="jt_bridge", color=(150, 150, 150))
     dpg.add_text("", tag="jt_msg", color=(230, 200, 120), wrap=1000)
     dpg.add_text("", tag="jt_notes", color=(240, 110, 100), wrap=1000)   # why joints are off or faulted
@@ -269,6 +304,106 @@ def _on_slider(sender, app_data, user_data) -> None:
     S.link.set_targets(deg)
 
 
+def _record_start() -> str:
+    if S.player and S.player.running:
+        return "Stop playing first"
+    return S.recorder.start()
+
+
+def _record_stop() -> str:
+    try:
+        take = S.recorder.stop()
+    finally:
+        S.saving = False
+    if take is None:
+        return "Nothing recorded (no joint angles came in)"
+    S.takes_dirty = True
+    S.player.clear()
+    S.take_info = _describe(take)
+    return f"Saved {take.path.name}   {S.take_info}"
+
+
+def _on_record_stop(*_a) -> None:
+    if not S.saving:
+        S.saving = True
+        _bg(_record_stop)
+
+
+def _describe(take: takes.Take) -> str:
+    fast = max(take.peak_speeds().items(), key=lambda kv: kv[1], default=None)
+    return (f"{take.duration_ms / 1000:.1f} s, {len(take.times)} frames at {take.rate_hz:.0f} Hz, "
+            + ", ".join(f"J{j}" for j in take.joints)
+            + (f"; fastest J{fast[0]} {fast[1]:.0f} deg/s" if fast else ""))
+
+
+def _mark_takes_dirty(*_a) -> None:
+    S.takes_dirty = True
+
+
+def _on_take_pick(sender=None, app_data=None, user_data=None) -> None:
+    name = dpg.get_value("jt_take")
+    if S.player:
+        S.player.clear()
+
+    def run() -> None:
+        try:
+            S.take_info = name + ": " + _describe(takes.read_take(takes.takes_dir() / name))
+        except (OSError, takes.TakeError) as e:
+            S.take_info = f"{name}: {e}"
+    threading.Thread(target=run, daemon=True).start()
+
+
+def _play() -> str:
+    name = dpg.get_value("jt_take")
+    if not name:
+        return "Record a take first (or pick one)"
+    if S.recorder.recording:
+        return "Stop recording first"
+    try:
+        take = takes.read_take(takes.takes_dir() / name)
+        return S.player.play(take, float(dpg.get_value("jt_play_speed")))
+    except (OSError, takes.TakeError) as e:
+        return f"Can't play {name}: {e}"
+
+
+def _take_status_text() -> str:
+    r = S.recorder.status() if S.recorder else None
+    if r and r["recording"]:
+        return f"RECORDING  {r['seconds']:5.1f} s   {r['frames']} frames   {r['rateHz']:.0f} Hz   (Stop to save)"
+    p = S.player.status() if S.player else None
+    if p and S.player.running:
+        if p["state"] == "lead-in":
+            return f"PLAY {p['name']}: moving to the first pose..."
+        return f"PLAYING {p['name']}  {p['seconds']:5.1f} / {p['duration']:.1f} s"
+    if p and p["message"]:
+        return f"{p['name']}: {p['message']}"
+    return S.take_info
+
+
+def _update_takes(snap: dict) -> None:
+    if S.recorder is None:
+        return
+    st = S.recorder.status()
+    stopped_itself = not st["recording"] and st["frames"] > 1          # the time limit
+    if (stopped_itself or (st["recording"] and not snap["connected"])) and not S.saving:
+        S.saving = True
+        _bg(_record_stop)
+    if S.takes_dirty:
+        S.takes_dirty = False
+        names = [p.name for p in takes.list_takes(takes.takes_dir())]
+        if names != S.takes_shown:
+            S.takes_shown = names
+            cur = dpg.get_value("jt_take")
+            dpg.configure_item("jt_take", items=names)
+            if names and cur not in names:
+                dpg.set_value("jt_take", names[0])
+                _on_take_pick()
+    busy_rec, busy_play = st["recording"], bool(S.player and S.player.running)
+    dpg.configure_item("jt_rec", enabled=not busy_rec and not busy_play and snap["connected"])
+    dpg.configure_item("jt_play", enabled=not busy_rec and not busy_play and snap["connected"])
+    dpg.set_value("jt_take_status", _take_status_text())
+
+
 def notes_text(joints: list[dict]) -> str:
     """Each joint's note (why it is off or faulted), joints with the same note on one line:
     'J1, J2, J3: not calibrated...   ·   J8 FAULT: lifter fault...'."""
@@ -295,6 +430,7 @@ def update() -> None:
     _send_speeds()
     snap = S.link.snapshot()
     dpg.set_value("jt_bridge", S.bridge_text())
+    _update_takes(snap)
     if not snap["connected"] or not snap["joints"]:
         if S.shape:
             dpg.delete_item("jt_rows", children_only=True)

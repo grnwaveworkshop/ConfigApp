@@ -192,6 +192,13 @@ class SimCanBench(Transport):
             return 4
         return 2 if self._streaming else 1
 
+    def hand_move(self, j: int, deg: float) -> None:
+        """Tests: someone moves joint j by hand (torque off), like holding the real arm."""
+        with self._lock:
+            J = self.j[j]
+            if not J.enabled:
+                J.pos = J.sp = J.goal = float(deg)
+
     def enabled_mask(self) -> int:
         return sum(1 << (k - 1) for k in range(1, JOINTS + 1) if self.j[k].enabled)
 

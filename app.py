@@ -521,6 +521,8 @@ def _connect(transport) -> None:
     auto = getattr(profiles.active, "AUTO_STREAM", None) if has_joints else None
     if auto:
         b.stream(*auto)
+        LINK.note_stream(*auto)        # a take raises the rate and puts this back
+    LINK.fw_text = f"{fw // 10000}.{(fw // 100) % 100}.{fw % 100}"
     set_status(f"Connected - {profiles.active.NAME}, fw {fw // 10000}.{(fw // 100) % 100}.{fw % 100}, "
                f"{len(params)} params" + (f", {LINK.snapshot()['count']} joints" if has_joints else "")
                + (f", telemetry {auto[0]} Hz" if auto else ""))
@@ -654,6 +656,7 @@ def job_stream(hz: int, mask: int | None = None) -> None:
         if not link_is_up():
             return
         bot.stream(hz, mask)
+        LINK.note_stream(hz, mask)
         set_status(f"Telemetry {hz} Hz" if hz else "Telemetry stopped")
     io_q.put(run)
 

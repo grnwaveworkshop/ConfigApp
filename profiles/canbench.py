@@ -76,6 +76,7 @@ JOINT_SPEED_KEYS: dict[int, str] = {j: f"joint.j{j}.maxVel" for j in _J}
 JOINT_ID_KEYS: dict[int, str] = {j: f"joint.j{j}.canId" for j in _J}    # + Set (setid:, RobStride)
 JOINT_TORQUE = True             # t1..t6 / c1..c6: the N.m / C column
 JOINT_ZERO = True               # <KJZ>: the Zero column
+JOINT_POLL_KEY = "loop.pollHz"   # takes.py raises it while recording: reads of joints with torque off
 JOINT_BUTTONS: list[tuple[str, str, str]] = [
     ("Scan buses", "scan", "List the motors answering on XTC1 and XTC2 (only while every joint is off)"),
 ]

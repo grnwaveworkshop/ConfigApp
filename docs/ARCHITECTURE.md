@@ -140,7 +140,8 @@ connection via `<KC>` + a `<KN##>` sweep; nothing is hardcoded client-side.
 | `eventsini.py` | Orchestron's `events.ini` as an editable, round-trip-safe document (no UI, no I/O): rules (incl. named-button triggers and `cycle()`), buttons, modifiers, presets, activities, and the firmware's checks |
 | `events_page.py` | The Events tab: rule / button / modifier / activity editors, Learn and Capture, live inputs and button lights, fired markers, move up/down, robot load/save |
 | `joint_link.py` | `JointLink`: the connected robot's joints as plain data (`snapshot()`), state from telemetry; targets coalesced to 25 per second on a worker thread; enable, disable, e-stop, zero, actions |
-| `joints_page.py` | The Joints tab: torque switch, target slider, angle, torque / temperature and Zero per joint; commands on short-lived threads |
+| `joints_page.py` | The Joints tab: torque switch, target slider, angle, torque / temperature and Zero per joint; Takes (Record, Play); commands on short-lived threads |
+| `takes.py` | Takes: `TakeRecorder` keeps p1..pN from every frame (via `JointLink.add_listener`) and saves `takes/<robot>/REC_NNN.csv` in Orchestron's take format (`ms,j1,...`, tenths of a degree); `TakePlayer` sends a take as targets at 50 Hz after a slow move to its first pose |
 | `webbridge.py` | `WebBridge`: HTTP on 127.0.0.1 (ThreadingHTTPServer). Serves a page at `/` and `web/bridge.html` at `/test`, and the `/api/*` calls on the shared `JointLink`. Other web origins get 403 unless allowed |
 | `bridge.py` | The web bridge without the GUI: `--port COMx`, `--sim`, `--list`, `--http PORT`, `--page`, `--allow-origin` |
 | `sim_canbench.py` | `SimCanBench`: a `Transport` that answers like CanBench (six simulated joints), keys read from `../CanBench/src/ConfigParams.def` |
@@ -205,6 +206,10 @@ Joints add three more threads, all going through the same `RobotClient`, whose r
 - The Joints tab's buttons run each command on a short-lived thread, so a robot that doesn't answer
   can't freeze the render loop.
 - `WebBridge` serves each HTTP request on its own thread (ThreadingHTTPServer).
+- `TakePlayer` plays a take on its own thread. It sets targets through `JointLink`, raising
+  `target_hz` to 50 while it plays. `TakeRecorder` runs inside the telemetry callback (a list
+  append under its lock). While a take records, it raises the stream to 100 Hz and CanBench's
+  `loop.pollHz` to 100, then puts both back.
 
 The GUI and the bridge share one `JointLink`, so both show the same state. On exit the app stops
 the bridge and disables the joints.

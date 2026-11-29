@@ -11,6 +11,10 @@ Owns no connection: attach() it to a RobotClient that is already open. It keeps
     where it has got to when targets stop for safety.hostTimeoutMs (500 ms), which would otherwise
     stop a long move partway once the slider stops; now only a dead ConfigApp or USB link does.
 Enable clears both, so a pose from before can never move a joint that was just switched on.
+Listeners (add_listener) get every telemetry frame: takes.TakeRecorder records from them. The
+target rate is `target_hz` (TARGET_HZ; takes.TakePlayer raises it while it plays), and the
+telemetry rate the app last asked for is kept (note_stream / stream_setting) so a take can put
+it back.
 Enable / disable / e-stop / zero go straight out on the caller's thread (RobotClient requests are
 serialised by Protocol's lock, so this is safe next to the app's own io worker).
 """
@@ -51,6 +55,10 @@ class JointLink:
         self._states: tuple[int, ...] = ()
         self._modes: dict[int, str] = MODES
         self._on_status = on_status or (lambda _m: None)
+        self._listeners: list[Callable[[TelemetryFrame], None]] = []
+        self._stream: tuple[int, int | None] = (0, None)     # (Hz, mask) the app last asked for
+        self.target_hz = TARGET_HZ
+        self.fw_text = ""            # the robot's firmware version, for take files (the app sets it)
         self.last_error = ""
         self.targets_sent = 0
         self.keepalives_sent = 0
@@ -84,6 +92,13 @@ class JointLink:
         with self._lock:
             return (1 << self._count) - 1 if self._count else 0
 
+    @property
+    def enabled_mask(self) -> int:
+        """Joints with torque on, as the robot last said (<KJ>, an enable or disable reply).
+        Telemetry can lag it by a frame right after an enable."""
+        with self._lock:
+            return self._mask
+
     def detach(self) -> None:
         with self._lock:
             self._bot = None
@@ -111,9 +126,34 @@ class JointLink:
             states = tuple(int(fr.raw.get(f"st{k}", -1)) for k in range(1, self._count + 1))
             changed = states != self._states
             self._states = states
+            listeners = list(self._listeners)
         if changed:                 # a fault or a state change: fetch the table (its notes) now
             self._table_t = 0.0
             self._wake.set()
+        for cb in listeners:
+            cb(fr)
+
+    def add_listener(self, cb: Callable[[TelemetryFrame], None]) -> None:
+        """cb(frame) for every telemetry frame, on the reader thread (keep it short)."""
+        with self._lock:
+            self._listeners.append(cb)
+
+    # -- telemetry rate ----------------------------------------------------------- #
+    def note_stream(self, hz: int, mask: int | None = None) -> None:
+        """The app changed the stream (Dashboard Apply, auto stream on connect): remember it."""
+        with self._lock:
+            self._stream = (int(hz), mask if mask is not None else self._stream[1])
+
+    @property
+    def stream_setting(self) -> tuple[int, int | None]:
+        """(Hz, mask) of the stream as last set; mask None = unknown (the robot's own)."""
+        with self._lock:
+            return self._stream
+
+    def stream(self, hz: int, mask: int | None = None) -> None:
+        """<KR>: set the telemetry stream (and remember it)."""
+        self._need().stream(hz, mask)
+        self.note_stream(hz, mask)
 
     def refresh_table(self) -> None:
         with self._lock:
@@ -293,7 +333,7 @@ class JointLink:
                 bot = self._bot
             if bot is None or not bot.is_open:
                 continue
-            gap = 1.0 / TARGET_HZ - (time.time() - self._last_sent)
+            gap = 1.0 / max(1, self.target_hz) - (time.time() - self._last_sent)
             if gap > 0:
                 time.sleep(gap)
             with self._send_lock:

@@ -10,6 +10,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-11-29
+
+Record a robot's joints while you move it by hand, and play the take back.
+
+### Added
+- **Takes on the Joints tab** (`takes.py`): **Record** keeps every joint's angle from telemetry until
+  **Stop**. With torque off you move the arm by hand (hold it up: nothing carries its weight).
+  - The take is saved as `takes/<robot>/REC_NNN.csv` in Orchestron's take format: `#` key=value
+    lines, then `ms,j1,j2,...` in tenths of a degree, with `rec.source=joints`. Orchestron's
+    `rec2seq.py` can grow a joint mode on the same file.
+  - While recording, telemetry runs at 100 Hz and CanBench's `loop.pollHz` at 100, so joints with
+    torque off are read often enough. Both go back afterwards (`JOINT_POLL_KEY` in the profile).
+  - A take stops itself after 10 min, or when the robot disconnects, and is saved.
+  - **Play** moves the joints with torque on to the take's first pose (20 deg/s, at least 1 s),
+    then sends the take as targets at 50 Hz on its own clock. **Speed** plays it at 0.25-1x.
+  - Joints with torque off are left alone. Play says which joints the take moves faster than their
+    speed limit (they lag).
+  - Stop playing, Disable, E-STOP or a fault end it; the joints hold where they got to.
+  - Take list (newest first), Refresh, and Folder (opens the takes folder).
+- `JointLink`:
+  - `add_listener()`: frame callbacks; the recorder uses them.
+  - `target_hz`: settable target rate, 25 by default; the player raises it to 50.
+  - `stream()`, `note_stream()` and `stream_setting`: the telemetry rate the app last set, so a
+    take can put it back.
+  - `enabled_mask` and `fw_text`.
+- `SimCanBench.hand_move()`: tests move a joint with torque off, as a hand would.
+- Tests: `tests/test_takes.py`, 12 tests.
+
 ## [0.19.0] - 2026-11-28
 
 The Joints tab for RX-80B (Bob, firmware 2.10.0+), and for any robot that answers `<KJ>`.
