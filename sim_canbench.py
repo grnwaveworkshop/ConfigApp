@@ -20,10 +20,21 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import envelope
+import takeproc
+import takes
 from transport import Transport
 
-FW_INT = 100            # 0.1.0
+FW_INT = 700            # 0.7.0: takes recorded, played and logged on the board, sequences (seq:NAME)
 JOINTS = 6
+NAME_MAX = 15
+PARK_STALL_S = 1.0      # as Joints.cpp kParkStallMs
+PARK_SETTLE_S = 0.3     # as Joints.cpp kParkSettleMs, kStillDegS, kStillMaxMs
+STILL_DEG_S = 3.0
+STILL_MAX_S = 2.0
+_NAME_DESC = "Joint name: 0-15 letters, digits, - _ . (no spaces), shown beside J1..J6; empty = none"
+_PHASE_NOTES = {"park_move": "parking: going home", "park_settle": "parking: settling at home",
+                "release": "releasing: stiffness fading", "release_still": "releasing: waiting until still"}
 _DEF = Path(__file__).resolve().parent.parent / "CanBench" / "src" / "ConfigParams.def"
 _PARAM_RE = re.compile(
     r'^PARAM\(\s*(\w+)\s*,\s*"([^"]+)"\s*,\s*(\w+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(\d+)\s*,\s*"(.*)"\)')
@@ -31,8 +42,16 @@ CONFIGURATOR_RANGES = {1: (-180, 180), 2: (-20, 200), 3: (-165, 120), 4: (-150, 
 
 ACTIONS = [("Motors", "Enable all", "enable"), ("Motors", "Disable all", "disable"),
            ("Motors", "E-STOP", "estop"), ("Motors", "Clear faults", "clear"), ("Motors", "Home", "home"),
-           ("Motors", "Sweep test", "sweep"), ("Motors", "Stop", "stop"),
+           ("Motors", "Park", "park"), ("Motors", "Sweep test", "sweep"), ("Motors", "Stop", "stop"),
+           ("Joints", "Set home here", "sethome"), ("Joints", "Show limits", "limits"),
+           ("Takes", "Record start/stop", "rec:toggle"), ("Takes", "Play last take", "play:last"),
+           ("Takes", "Log start/stop", "log:toggle"), ("Takes", "List files", "files"),
            ("Bus", "Scan buses", "scan"), ("System", "Status", "status")]
+FOLLOW_TAU = 0.03       # Joints.cpp kFollowTau: a playing joint's setpoint closes on its goal in 30 ms
+MIN_LEAD_S = 0.3        # Playback.cpp kMinLeadMs
+# FileTransfer::Allowed: read these; write the first two kinds only
+_READ_NAMES = re.compile(r"(jointlimits\.ini|sequences\.ini|config\.ini|REC/REC_\d+\.csv|LOG/LOG_\d+\.csv)$", re.I)
+_WRITE_NAMES = re.compile(r"(jointlimits\.ini|sequences\.ini|REC/REC_\d+\.csv)$", re.I)
 
 
 @dataclass
@@ -87,6 +106,14 @@ class _Joint:
     faulted: bool = False
     why: str = ""           # the fault reason; kept as last_fault through clear (like the firmware)
     last_fault: str = ""
+    phase: str = "run"      # run, park_move, park_settle, release, release_still (Joints.cpp Phase)
+    phase_t: float = 0.0    # when the phase began (monotonic s)
+    eff: float = 0.0        # goal inside the coupled limits (jointlimits.ini)
+    lim_table: int = 0      # the table holding / pushing it, 0 none, -1 bad file
+    lim_push: bool = False
+    stall_t: float = 0.0    # park: stopped short of home since
+    follow: bool = False    # the player drives it (Joints.cpp bFollow)
+    follow_rate: float = 0.0
 
 
 @dataclass
@@ -108,6 +135,11 @@ class SimCanBench(Transport):
                 self._set_key(pre + "maxVel", 180)
                 self._set_key(pre + "maxAcc", 720)
         self.j = [_Joint() for _ in range(JOINTS + 1)]
+        self.names = [""] * JOINTS          # joint.jN.name, text keys 0..5 (<KX>)
+        self.files: dict[str, bytes] = {}   # the pretend SD card (<KF>): jointlimits.ini
+        self.limit_set = envelope.LimitSet()
+        self.limits_status = "none"
+        self._upload: tuple[str, int, bytearray] | None = None
         self._open = False
         self._lock = threading.RLock()
         self._tele_hz = 0
@@ -118,6 +150,10 @@ class SimCanBench(Transport):
         self._sweeping = False
         self._sweep_mask = 0
         self._thread: threading.Thread | None = None
+        self._rec: dict = {"state": 0, "frames": [], "joints": [], "file": "", "end": "stopped"}
+        self._log: dict = {"state": 0, "rows": [], "joints": [], "file": "", "end": "stopped"}
+        self._play: dict | None = None     # Playback.cpp: name, lanes, lead, times, end
+        self.console: list[str] = []       # what the board would print (Serial), for tests
         self.sent: list[str] = []          # every frame body received, for tests
         self.t0 = time.monotonic()
 
@@ -137,7 +173,37 @@ class SimCanBench(Transport):
         return self._open
 
     def describe(self) -> str:
-        return "simulated CanBench"
+        return "simulated CanBench" + (f" ({self.ini_name})" if self.ini_name else "")
+
+    ini_name = ""
+
+    def load_ini(self, path: Path) -> int:
+        """Take a CanBench config.ini's settings (`key = value`, raw integers as on the SD card;
+        `[section]`, `#` and `;` lines skipped), e.g. a copy of the real board's, so the sim has its
+        endpoints, speed limits and joints on/off. `sim.jN.pos = <tenths of a degree>` sets where
+        joint N starts. Unknown keys are ignored. Returns how many lines were used."""
+        used = 0
+        for line in Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
+            nm = re.match(r"\s*joint\.j(\d)\.name\s*=\s*([^\s;#]*)\s*(?:[;#].*)?$", line)
+            if nm and 1 <= int(nm.group(1)) <= JOINTS:
+                if self.set_name(int(nm.group(1)) - 1, nm.group(2)) is None:
+                    used += 1
+                continue
+            m = re.match(r"\s*([\w.]+)\s*=\s*(-?\d+)\s*(?:[;#].*)?$", line)
+            if not m:
+                continue
+            key, v = m.group(1), int(m.group(2))
+            p = re.fullmatch(r"sim\.j(\d)\.pos", key)
+            if p and 1 <= int(p.group(1)) <= JOINTS:
+                J = self.j[int(p.group(1))]
+                J.pos = J.sp = J.goal = v / 10.0
+                used += 1
+                continue
+            if any(q.key == key for q in self.params):
+                self._set_key(key, v)
+                used += 1
+        self.ini_name = Path(path).name
+        return used
 
     def write(self, data: bytes) -> None:
         for body in re.findall(r"<([^<>]*)>", data.decode("ascii", "replace")):
@@ -168,6 +234,46 @@ class SimCanBench(Transport):
     def used(self, j: int) -> bool:
         return self._get(j, "enabled") == 1
 
+    def set_name(self, t: int, value: str) -> str | None:
+        """Text key t (joint t+1's name), as ConfigManager::SetText. None = taken, else why not."""
+        if not 0 <= t < JOINTS:
+            return "no such text key"
+        if len(value) > NAME_MAX:
+            return "at most 15 characters"
+        if not re.fullmatch(r"[A-Za-z0-9_.-]*", value):
+            return "letters, digits, - _ . only (no spaces)"
+        if value and any(i != t and n.lower() == value.lower() for i, n in enumerate(self.names)):
+            return "another joint has that name"
+        self.names[t] = value
+        return None
+
+    def _key_ms(self, key: str, default: int) -> int:
+        try:
+            return self._key(key).value
+        except StopIteration:
+            return default
+
+    def _start_release(self, J: _Joint, now: float) -> None:
+        J.phase, J.phase_t = "release", now
+        J.goal = J.sp
+
+    def _soft_disable(self, mask: int) -> None:
+        """Joints::Disable: the soft release (park.releaseMs), or off at once when it is 0."""
+        now = time.monotonic()
+        soft = self._key_ms("park.releaseMs", 0) > 0
+        for k in range(1, JOINTS + 1):
+            J = self.j[k]
+            if not mask & (1 << (k - 1)) or not J.enabled:
+                continue
+            if not soft:
+                J.enabled, J.phase = False, "run"
+            elif J.phase not in ("release", "release_still"):
+                self._start_release(J, now)
+        running = [self.j[k] for k in range(1, JOINTS + 1) if self.j[k].enabled and self.j[k].phase == "run"]
+        if not running:
+            self._streaming = False
+            self._sweeping = False
+
     def limits(self, j: int) -> tuple[float, float]:
         lo, hi = self._get(j, "min", -300) / 10.0, self._get(j, "max", 300) / 10.0
         return (lo, hi) if lo <= hi else (hi, lo)
@@ -188,8 +294,12 @@ class SimCanBench(Transport):
             return 3
         if not any(self.j[k].enabled for k in range(1, JOINTS + 1)):
             return 0
+        if any(self.j[k].enabled and self.j[k].phase != "run" for k in range(1, JOINTS + 1)):
+            return 5
         if self._sweeping:
             return 4
+        if any(self.j[k].enabled and self.j[k].follow for k in range(1, JOINTS + 1)):
+            return 6
         return 2 if self._streaming else 1
 
     def hand_move(self, j: int, deg: float) -> None:
@@ -215,21 +325,55 @@ class SimCanBench(Transport):
         if self._streaming and host_to and now - self._host_ms > host_to:
             self._streaming = False
             for k in range(1, JOINTS + 1):
-                if self.j[k].enabled:
+                if self.j[k].enabled and self.j[k].phase == "run" and not self.j[k].follow:
                     self.j[k].goal = self.j[k].sp
+        self._play_tick(now)
         steps = max(1, int(dt / 0.005))
         h = dt / steps
-        for k in range(1, JOINTS + 1):
+        ks = [k for k in range(1, JOINTS + 1) if self.used(k)]
+        vmaxs = {k: float(self._get(k, "maxVel", 60)) for k in ks}
+        amaxs = {k: float(self._get(k, "maxAcc", 240)) for k in ks}
+        for k in ks:
             J = self.j[k]
-            if not self.used(k):
-                continue
-            vmax, amax = float(self._get(k, "maxVel", 60)), float(self._get(k, "maxAcc", 240))
-            for _ in range(steps):
-                if J.enabled and self._sweeping and self._sweep_mask & (1 << (k - 1)) and J.sp == J.goal and J.spv == 0.0:
-                    lo, hi = self.limits(k)       # sweep: at one endpoint, head for the other
+            # park and the soft release (Joints.cpp controlJoint), once per advance
+            if J.enabled and J.phase == "park_move":
+                vmaxs[k] = min(vmaxs[k], float(self._key_ms("park.speed", 30)))
+                stopped = J.sp == J.eff and J.spv == 0.0      # home, or stopped short by a limit
+                if not stopped:
+                    J.stall_t = 0.0
+                elif not J.stall_t:
+                    J.stall_t = now
+                if stopped and (J.eff == J.goal or now - J.stall_t >= PARK_STALL_S):
+                    J.phase, J.phase_t = "park_settle", now
+            elif J.enabled and J.phase == "park_settle" and now - J.phase_t >= PARK_SETTLE_S:
+                self._start_release(J, now)
+            elif J.enabled and J.phase == "release" and now - J.phase_t >= self._key_ms("park.releaseMs", 0) / 1000.0:
+                J.phase, J.phase_t = "release_still", now
+            elif J.enabled and J.phase == "release_still" and (abs(J.vel) < STILL_DEG_S or now - J.phase_t >= STILL_MAX_S):
+                J.enabled, J.phase = False, "run"
+        for _ in range(steps):
+            self._apply_limits()                  # every step, from where all the joints are
+            for k in ks:
+                J = self.j[k]
+                vmax, amax = vmaxs[k], amaxs[k]
+                goal = J.goal if J.phase.startswith("release") else J.eff
+                if J.enabled and self._sweeping and self._sweep_mask & (1 << (k - 1)) and J.sp == goal and J.spv == 0.0:
+                    lo, hi = self.limits(k)       # sweep: at one end (or a limit), head for the other
                     J.goal = lo if J.goal >= hi else hi
-                if J.enabled:
-                    err = J.goal - J.sp
+                    goal = J.sp
+                if J.enabled and J.follow and J.phase == "run":
+                    # Joints.cpp followStep: track the moving goal, its speed fed forward
+                    v = (J.follow_rate if goal == J.goal else 0.0) + (goal - J.sp) / FOLLOW_TAU
+                    v = max(-vmax, min(vmax, v))
+                    if amax > 0:
+                        v = J.spv + max(-amax * h, min(amax * h, v - J.spv))
+                    J.spv = v
+                    J.sp += v * h
+                    new = J.pos + (J.sp - J.pos) * min(1.0, h / 0.04)
+                    J.vel = (new - J.pos) / h
+                    J.pos = new
+                elif J.enabled:
+                    err = goal - J.sp
                     hh = 0.5 * amax * h
                     vdes = min(vmax, -hh + math.sqrt(hh * hh + 2 * amax * abs(err))) if amax > 0 else vmax
                     vdes = math.copysign(vdes, err)
@@ -240,8 +384,8 @@ class SimCanBench(Transport):
                         dv = max(-amax * h, min(amax * h, dv))
                     J.spv += dv
                     J.sp += J.spv * h
-                    if abs(J.goal - J.sp) < 1e-3 and abs(J.spv) <= 2 * amax * h:
-                        J.sp, J.spv = J.goal, 0.0
+                    if abs(goal - J.sp) < 1e-3 and abs(J.spv) <= 2 * amax * h:
+                        J.sp, J.spv = goal, 0.0
                     # the motor follows the setpoint with a 40 ms lag
                     new = J.pos + (J.sp - J.pos) * min(1.0, h / 0.04)
                     J.vel = (new - J.pos) / h
@@ -249,6 +393,42 @@ class SimCanBench(Transport):
                 else:
                     J.vel *= 0.9
                     J.sp, J.goal = J.pos, J.pos
+                    J.follow = False
+        self._rec_tick(now)
+        self._log_tick(now)
+        if not self.enabled_mask():                # card writes wait for every joint off
+            self._rec_write()
+            self._log_write()
+
+    def _apply_limits(self) -> None:
+        """Joints.cpp applyLimits(): each joint's goal inside this step's coupled limits."""
+        js = {}
+        for k in range(1, JOINTS + 1):
+            J = self.j[k]
+            lo, hi = self.limits(k)
+            sp = J.sp if J.enabled else J.pos
+            js[k] = envelope.JointIn(J.enabled and not J.phase.startswith("release"), sp, J.goal,
+                                     min(lo, sp), max(hi, sp), J.enabled or self.used(k))
+        out = envelope.apply(self.limit_set, js)
+        for k, o in out.items():
+            J = self.j[k]
+            if js[k].active:
+                J.eff, J.lim_table, J.lim_push = o.goal(js[k])
+            else:
+                J.eff, J.lim_table, J.lim_push = J.goal, 0, False
+
+    def load_limits(self) -> str:
+        """Joints::LoadLimits: (re)read jointlimits.ini from the pretend SD card."""
+        data = self.files.get(envelope.FILE_NAME)
+        if data is None:
+            self.limit_set, self.limits_status = envelope.LimitSet(), "none"
+            return "none (no file): no coupled limits"
+        self.limit_set = envelope.parse(data.decode("utf-8", "replace"))
+        if not self.limit_set.ok:
+            self.limits_status = self.limit_set.error
+            return f"{self.limit_set.error}: every joint blocked until it's fixed or removed"
+        self.limits_status = "ok" if self.limit_set.tables else "none"
+        return f"{len(self.limit_set.tables)} table(s)"
 
     def _telemetry(self) -> str:
         ms = int((time.monotonic() - self.t0) * 1000)
@@ -311,7 +491,13 @@ class SimCanBench(Transport):
         if c == "W":
             return self._reply("KW,1")
         if c == "L":
+            self.load_limits()
             return self._reply("KL,1")
+        if c == "F":
+            err = self._file(b)
+            if err:
+                self._reply(f"KE0,{err}")
+            return None
         if c == "T":
             return self._reply(self._telemetry())
         if c == "R":
@@ -335,7 +521,113 @@ class SimCanBench(Transport):
             return self._reply("KE0,1")
         if c == "J":
             return self._joints(rest)
+        if c == "X":                               # text keys: the joint names (CommandProtocol handleText)
+            if rest == "":
+                return self._reply(f"KX,{JOINTS}")
+            m = re.match(r"S(\d+),(.*)$", rest)
+            if m:
+                t = int(m.group(1))
+                why = self.set_name(t, m.group(2))
+                if why:
+                    return self._reply(f"KE{t},{1 if why == 'no such text key' else 2},{why}")
+                return self._reply(f"KXS{t},1,{self.names[t]},")
+            if rest.startswith("O"):
+                return self._reply("KE0,1")
+            if num and 0 <= int(num.group(1)) < JOINTS:
+                t = int(num.group(1))
+                return self._reply(f"KX{t},joint.j{t + 1}.name,{self.names[t]},0,,{_NAME_DESC}")
+            return self._reply("KE0,1")
         return self._reply("KE0,1")
+
+    @staticmethod
+    def _canon(name: str) -> str:
+        """The card's file names are any case (FAT): one spelling for the pretend card."""
+        m = re.fullmatch(r"(rec|log)/(rec|log)_(\d+)\.csv", name, re.I)
+        return f"{m.group(1).upper()}/{m.group(2).upper()}_{m.group(3)}.csv" if m else name.lower()
+
+    def card_listing(self) -> list[tuple[str, int]]:
+        """SdFiles::List: the root's .ini files, then REC/ and LOG/."""
+        out = [(n, len(self.files[n])) for n in (envelope.FILE_NAME, "sequences.ini") if n in self.files]
+        out.append(("config.ini", len(self._config_text())))
+        for d in ("REC", "LOG"):
+            out += sorted((n, len(v)) for n, v in self.files.items() if n.startswith(d + "/"))
+        return out[:64]
+
+    def _config_text(self) -> bytes:
+        return "".join(f"{p.key} = {p.value}\n" for p in self.params[1:]).encode()
+
+    def _file(self, b: str) -> int:
+        """FileCommands.cpp: <KFR> <KFO> <KFW> <KFC> <KFX> <KFL>. 0 = replied, else an error code.
+        Uploads and the listing are refused (4) while a joint has torque on."""
+        op, args = (b[2] if len(b) > 2 else ""), (b[4:] if len(b) > 3 and b[3] == "," else "")
+        name, _, rest = args.partition(",")
+        torque = bool(self.enabled_mask())
+        if op == "L":
+            if b[3:] == "":
+                if torque:
+                    return 4
+                self._listing = self.card_listing()
+                self._reply(f"KFL,{len(self._listing)}")
+                return 0
+            i = int(b[3:]) if b[3:].isdigit() else -1
+            listing = getattr(self, "_listing", [])
+            if not 0 <= i < len(listing):
+                return 1
+            self._reply(f"KFL{i},{listing[i][0]},{listing[i][1]}")
+            return 0
+        if op == "R":
+            if not _READ_NAMES.fullmatch(name) or not rest.lstrip("-").isdigit():
+                return 3
+            key = self._canon(name)
+            if key == "config.ini":
+                data = self._config_text()
+            elif key in self.files:
+                data = self.files[key]
+            else:
+                self._reply("KFR,0,-1,")
+                return 0
+            off = int(rest)
+            self._reply(f"KFR,{off},{len(data)},{data[off:off + 96].hex()}")
+            return 0
+        if op == "O":
+            self._upload = None
+            if torque:
+                return 4
+            if not _WRITE_NAMES.fullmatch(name):
+                return 3
+            if not rest.isdigit() or int(rest) > 32768:
+                return 5
+            self._upload = (self._canon(name), int(rest), bytearray())
+            self._reply(f"KFO,{rest}")
+            return 0
+        if op == "W":
+            try:
+                chunk = bytes.fromhex(args)
+            except ValueError:
+                chunk = None
+            if self._upload is None or chunk is None or len(self._upload[2]) + len(chunk) > self._upload[1]:
+                self._upload = None
+                return 5
+            self._upload[2].extend(chunk)
+            self._reply(f"KFW,{len(self._upload[2])}")
+            return 0
+        if op == "C":
+            up, self._upload = self._upload, None
+            if torque:
+                return 4
+            import zlib
+            if up is None or len(up[2]) != up[1] or f"{zlib.crc32(bytes(up[2])):08x}" != args.lower():
+                return 5
+            self.files[up[0]] = bytes(up[2])
+            if up[0] == envelope.FILE_NAME:
+                self.load_limits()
+            self._reply(f"KFC,{up[1]}")
+            return 0
+        if op == "X":
+            self._upload = None
+            self._reply("KFX")
+            return 0
+        return 1
 
     def _joints(self, rest: str) -> None:
         if rest == "":
@@ -346,15 +638,31 @@ class SimCanBench(Transport):
                 return self._reply("KE0,1")
             lo, hi = self.limits(k)
             J = self.j[k]
+            note = J.why if J.faulted else self._note(J)
             return self._reply(f"KJ{k},{self.label(k)},{self.state(k)},{round(J.pos * 10)},"
                                f"{round(lo * 10)},{round(hi * 10)},{self._get(k, 'home')},{round(J.goal * 10)},"
-                               f"{J.why if J.faulted else (('last fault: ' + J.last_fault) if J.last_fault else '')}")
+                               f"{note}")
         sub, args = rest[0], rest[1:].lstrip(",")
+        if sub == "N":
+            return self._reply("KJN," + ",".join(self.names))
+        if sub == "L":
+            ls = self.limit_set
+            return self._reply(f"KJL,{len(ls.tables)},{ls.blocked},{self.limits_status}")
+        if sub == "R":
+            r, lg, pl = self._rec, self._log, self._play
+            rec_ms = int((time.monotonic() - r["t0"]) * 1000) if r["state"] == 1 else 0
+            pstate = pl["state"] if pl else 0
+            pname = pl["name"] if pl else ""
+            pms = int(pl["elapsed"] * 1000) if pl and pl["state"] == 3 else 0
+            pdur = int(pl["dur"] * 1000) if pl else 0
+            pmask = pl["mask"] if pl else 0
+            return self._reply(f"KJR,{r['state']},{len(r['frames'])},{rec_ms},{r['file']},{pstate},{pname},{pms},"
+                               f"{pdur},{pmask},{lg['state']},{len(lg['rows'])},{lg['file']}")
         if sub == "P":
             fields = rest[2:].split(",") if rest.startswith("P,") else []
             took = 0
             for k, s in enumerate(fields[:JOINTS], start=1):
-                if s.strip() == "" or not self.j[k].enabled:
+                if s.strip() == "" or not self.j[k].enabled or self.j[k].phase != "run" or self.j[k].follow:
                     continue
                 lo, hi = self.limits(k)
                 self.j[k].goal = max(lo, min(hi, int(s) / 10.0))
@@ -370,16 +678,12 @@ class SimCanBench(Transport):
             if sub == "E":
                 ok, msg = self._enable(mask)
                 return self._reply(f"KJE,{self.enabled_mask()},{msg}")
-            for k in range(1, JOINTS + 1):
-                if mask & (1 << (k - 1)):
-                    self.j[k].enabled = False
-            if not self.enabled_mask():
-                self._streaming = False
-                self._sweeping = False
+            self._soft_disable(mask)
             return self._reply(f"KJD,{self.enabled_mask()}")
         if sub == "X":
             for k in range(1, JOINTS + 1):
                 self.j[k].enabled = False
+                self.j[k].phase = "run"
             self._streaming = False
             self._sweeping = False
             return self._reply("KJX,1")
@@ -396,9 +700,33 @@ class SimCanBench(Transport):
             return self._reply(f"KJZ,{k},{z}")
         return self._reply("KE0,1")
 
+    def _note(self, J: _Joint) -> str:
+        """Joints::Note without a fault: a phase, the coupled limits, else the last fault."""
+        if J.enabled and J.phase not in ("run", "park_move"):
+            return _PHASE_NOTES[J.phase]
+        if J.enabled and J.lim_table:
+            if J.lim_table < 0:
+                return "holding: jointlimits.ini has an error"
+            return (("parking: " if J.phase == "park_move" else "") +
+                    f"{'folded' if J.lim_push else 'held'} by limit.{J.lim_table}")
+        if J.enabled and J.phase == "park_move":
+            return _PHASE_NOTES["park_move"]
+        return ("last fault: " + J.last_fault) if J.last_fault else ""
+
     def _enable(self, mask: int) -> tuple[bool, str]:
         why = []
         for k in range(1, JOINTS + 1):
+            J = self.j[k]
+            if mask & (1 << (k - 1)) and J.enabled and J.follow:
+                J.follow = False                   # taken back from the player: holding
+                J.goal = J.sp
+            if mask & (1 << (k - 1)) and J.enabled and J.phase != "run":
+                # parking or releasing: taken back, holding (Joints::Enable)
+                if J.phase.startswith("park"):
+                    J.goal = J.sp
+                else:
+                    J.goal, J.sp, J.spv = J.pos, J.pos, 0.0
+                J.phase = "run"
             if not mask & (1 << (k - 1)) or self.j[k].enabled:
                 continue
             if not self.used(k):
@@ -408,8 +736,11 @@ class SimCanBench(Transport):
             if self.j[k].faulted:
                 why.append(f"J{k} has a fault: clear it first")
                 continue
+            if self.limit_set.blocked >> (k - 1) & 1:
+                why.append(f"J{k} is blocked: jointlimits.ini has an error (limits)")
+                continue
             J = self.j[k]
-            J.enabled, J.goal, J.sp, J.spv = True, J.pos, J.pos, 0.0
+            J.enabled, J.goal, J.sp, J.spv, J.phase, J.eff = True, J.pos, J.pos, 0.0, "run", J.pos
         return bool(self.enabled_mask() & mask), "; ".join(why)
 
     def _action(self, cmd: str) -> tuple[bool, str]:
@@ -419,9 +750,7 @@ class SimCanBench(Transport):
             if m.group(1) == "enable":
                 ok, why = self._enable(mask)
                 return ok, f"enabled mask {self.enabled_mask()}" + (f" - {why}" if why else "")
-            for k in range(1, JOINTS + 1):
-                if mask & (1 << (k - 1)):
-                    self.j[k].enabled = False
+            self._soft_disable(mask)
             return True, f"enabled mask {self.enabled_mask()}"
         if cmd == "estop":
             self._joints("X")
@@ -434,13 +763,56 @@ class SimCanBench(Transport):
         if cmd == "home":
             took = 0
             for k in range(1, JOINTS + 1):
-                if self.j[k].enabled:
+                if self.j[k].enabled and not self.j[k].phase.startswith("release"):
                     lo, hi = self.limits(k)
                     self.j[k].goal = max(lo, min(hi, self._get(k, "home") / 10.0))
+                    self.j[k].phase = "run"
+                    self.j[k].follow = False
                     took |= 1 << (k - 1)
             self._streaming = False
             self._sweeping = False
             return bool(took), f"homing mask {took}" if took else "no joint enabled"
+        m = re.match(r"park(?::(\d))?$", cmd)
+        if m:                                  # Joints::Park
+            mask = 0x3F if not m.group(1) or m.group(1) == "0" else 1 << (int(m.group(1)) - 1)
+            took = 0
+            for k in range(1, JOINTS + 1):
+                J = self.j[k]
+                if not mask & (1 << (k - 1)) or not J.enabled or J.phase.startswith("release"):
+                    continue
+                lo, hi = self.limits(k)
+                J.goal = max(lo, min(hi, self._get(k, "home") / 10.0))
+                J.phase = "park_move"
+                J.follow = False
+                took |= 1 << (k - 1)
+            if took:
+                self._streaming = False
+                self._sweeping = False
+            return bool(took), (f"parking mask {took}: to home, then a soft release and torque off" if took
+                                else "no joint enabled")
+        m = re.match(r"sethome(?::(\d))?$", cmd)
+        if m:                                  # Joints::SetHomeHere
+            mask = 0x3F if not m.group(1) or m.group(1) == "0" else 1 << (int(m.group(1)) - 1)
+            parts, took = [], 0
+            for k in range(1, JOINTS + 1):
+                if not mask & (1 << (k - 1)):
+                    continue
+                jn = f"J{k} {self.names[k - 1]}" if self.names[k - 1] else f"J{k}"
+                if not self.used(k):
+                    if mask != 0x3F:
+                        parts.append(f"{jn} is off")
+                    continue
+                lo, hi = self.limits(k)
+                p = self.j[k].pos
+                if not lo <= p <= hi:
+                    parts.append(f"{jn} at {p:.1f} is outside its endpoints")
+                    continue
+                self._set_key(f"joint.j{k}.home", round(p * 10))
+                parts.append(f"{jn} home {p:.1f}")
+                took |= 1 << (k - 1)
+            if took:
+                parts.append("Save to SD to keep it")
+            return bool(took), "; ".join(parts) or "no joint is on"
         m = re.match(r"setid:(\d),(\d+)$", cmd)
         if m:                                  # as the firmware's Joints::SetMotorId
             k, new = int(m.group(1)), int(m.group(2))
@@ -465,11 +837,14 @@ class SimCanBench(Transport):
             want = int(m.group(1)) if m.group(1) and int(m.group(1)) > 0 else 0x3F
             took = 0
             for k in range(1, JOINTS + 1):
-                if not self.j[k].enabled:
+                if not self.j[k].enabled or self.j[k].phase.startswith("release"):
                     continue
                 if not want & (1 << (k - 1)):
-                    self.j[k].goal = self.j[k].sp      # enabled but not chosen: hold
+                    if self.j[k].phase == "run":
+                        self.j[k].goal = self.j[k].sp  # enabled but not chosen: hold
                     continue
+                self.j[k].phase = "run"
+                self.j[k].follow = False
                 self.j[k].goal = self.limits(k)[1]
                 took |= 1 << (k - 1)
             self._sweeping = bool(took)
@@ -478,14 +853,320 @@ class SimCanBench(Transport):
             return bool(took), (f"sweeping mask {took} between each joint's endpoints; stop to end" if took
                                 else "none of those joints has torque on")
         if cmd == "stop":
+            self._play_stop("stopped")
             self._sweeping = False
             for k in range(1, JOINTS + 1):
-                if self.j[k].enabled:
+                if self.j[k].enabled and not self.j[k].phase.startswith("release"):
                     self.j[k].goal = self.j[k].sp
+                    self.j[k].phase = "run"
             return True, "stopped: holding"
         if cmd == "status":
             return True, "printed on the console"
+        took = self._takes_action(cmd)
+        if took is not None:
+            return took
+        if cmd == "limits":
+            ls = self.limit_set
+            return ls.blocked == 0, f"jointlimits.ini: {self.limits_status}, {len(ls.tables)} table(s) (printed on the console)"
         return False, "unknown action"
+
+    # -- takes on the board (Recorder.cpp, Playback.cpp, Logger.cpp) ---------------------- #
+    def _print(self, line: str) -> None:
+        self.console.append(line)
+
+    def _takes_action(self, cmd: str) -> tuple[bool, str] | None:
+        """Actions.cpp: rec:, play:, seq:, log:, files. None = not one of these."""
+        if cmd.startswith("rec:"):
+            a = cmd[4:]
+            on = self._rec["state"] == 1
+            if a == "stop" or (a == "toggle" and on):
+                if not on:
+                    return False, "not recording"
+                self._rec_stop("stopped")
+                return True, f"take over: {len(self._rec['frames'])} frames; written to REC/ once every joint is off"
+            if a.startswith("start") or a == "toggle":
+                mask = int(a[6:], 0) if a.startswith("start,") else 0
+                return self._rec_start(mask & 0x3F)
+            return False, "use rec:start, rec:start,MASK, rec:stop or rec:toggle"
+        if cmd.startswith("play:"):
+            name = cmd[5:]
+            if name == "last":
+                name = self._rec["file"]
+                if not name:
+                    return False, "no take written since power-up: name one (play:REC_005)"
+            return self._play_take(name)
+        if cmd.startswith("seq:"):
+            return self._play_sequence(cmd[4:])
+        if cmd.startswith("log:"):
+            a = cmd[4:]
+            on = self._log["state"] == 1
+            if a == "stop" or (a == "toggle" and on):
+                if not on:
+                    return False, "not logging"
+                self._log_stop("stopped")
+                return True, f"log over: {len(self._log['rows'])} rows; written to LOG/ once every joint is off"
+            if a in ("start", "toggle"):
+                return self._log_start()
+            return False, "use log:start, log:stop or log:toggle"
+        if cmd == "files":
+            if self.enabled_mask():
+                return False, "turn every joint off first (a folder scan can stall the joints)"
+            listing = self.card_listing()
+            for n, size in listing:
+                self._print(f"  {n:<22} {size:8}")
+            return True, f"{len(listing)} file(s) (printed on the console)"
+        return None
+
+    def _next_name(self, d: str) -> str:
+        nums = [int(m.group(1)) for n in self.files if (m := re.fullmatch(rf"{d}/{d}_(\d+)\.csv", n))]
+        return f"{d}/{d}_{max(nums, default=0) + 1:03d}.csv"
+
+    # recorder
+    def _rec_start(self, mask: int) -> tuple[bool, str]:
+        r = self._rec
+        if r["state"] == 1:
+            return False, "already recording"
+        if r["state"]:
+            return False, "still writing the last take: turn every joint off first"
+        if self._play:
+            return False, f"playing {self._play['name']}: stop it first"
+        joints = [k for k in range(1, JOINTS + 1) if self.used(k) and (not mask or mask & (1 << (k - 1)))]
+        if not joints:
+            return False, "no joints to record"
+        hz = self._key_ms("rec.rateHz", 100)
+        r.update(state=1, frames=[], joints=joints, t0=time.monotonic(), next=time.monotonic(), period=1.0 / hz,
+                 hz=hz, cap=self._key_ms("rec.maxSeconds", 120) * hz, file="", end="stopped")
+        msg = f"recording J{', J'.join(map(str, joints))} at {hz} Hz, up to {self._key_ms('rec.maxSeconds', 120)} s"
+        self._print("REC " + msg)
+        return True, msg
+
+    def _rec_stop(self, why: str) -> None:
+        r = self._rec
+        if r["state"] != 1:
+            return
+        r["end"] = why.replace(" ", "_")
+        r["state"] = 2 if len(r["frames"]) >= 2 else 0
+
+    def _rec_tick(self, now: float) -> None:
+        r = self._rec
+        if r["state"] != 1 or now < r["next"]:
+            return
+        r["next"] += r["period"]
+        if now - r["next"] > r["period"]:
+            r["next"] = now + r["period"]
+        r["frames"].append((int((now - r["t0"]) * 1000), [round(self.j[k].pos * 10) for k in r["joints"]]))
+        if len(r["frames"]) >= r["cap"]:
+            self._rec_stop("full")
+
+    def _rec_write(self) -> None:
+        r = self._rec
+        if r["state"] != 2:
+            return
+        name = self._next_name("REC")
+        names = ",".join(f"J{k}" + (f"_{self.names[k - 1]}" if self.names[k - 1] else "") for k in r["joints"])
+        fw = f"{FW_INT // 10000}.{FW_INT // 100 % 100}.{FW_INT % 100}"
+        lines = [f"# app=CanBench-{fw}  robot=CanBench  fw.version={fw}",
+                 f"# rec.source=joints  rec.units=0.1deg  rec.rateHz={r['hz']}  rec.frames={len(r['frames'])}  "
+                 f"rec.end={r['end']}",
+                 "# rec.joints=" + ",".join(map(str, r["joints"])) + "  rec.names=" + names,
+                 "ms," + ",".join(f"j{k}" for k in r["joints"])]
+        t0 = r["frames"][0][0]
+        lines += [f"{ms - t0}," + ",".join(map(str, row)) for ms, row in r["frames"]]
+        self.files[name] = ("\n".join(lines) + "\n").encode()
+        r.update(state=0, file=name)
+        self._print(f"REC {name} written: {len(r['frames'])} frames")
+
+    # player
+    def _play_busy(self) -> str:
+        if self._play:
+            return f"already playing {self._play['name']}: stop it first"
+        if self._rec["state"] == 1:
+            return "recording: stop the take first"
+        return ""
+
+    def _play_take(self, name: str) -> tuple[bool, str]:
+        why = self._play_busy()
+        if why:
+            return False, why
+        n = name.strip()
+        if n.upper().startswith("REC/"):
+            n = n[4:]
+        if not n or "/" in n:
+            return False, "use play:REC_005 or play:5"
+        path = f"REC/REC_{int(n):03d}.csv" if n.isdigit() else self._canon("REC/" + (n if n.lower().endswith(".csv") else n + ".csv"))
+        data = self.files.get(self._canon(path))
+        if data is None:
+            return False, f"no take {path} on the card"
+        try:
+            take = takes.parse_take(data.decode("utf-8", "replace"), Path(path))
+        except takes.TakeError as e:
+            return False, str(e)
+        lanes = {}
+        for c, k in enumerate(take.joints):
+            if 1 <= k <= JOINTS and self.used(k):                  # a joint that isn't set up: left out
+                lanes[k] = takeproc.Track(take.times, [row[c] for row in take.rows], "pchip")
+        if not lanes:
+            return False, f"{path.split('/')[-1]}: none of its joints is set up"
+        return self._play_start(path.split("/")[-1], lanes, "hold")
+
+    def _play_sequence(self, name: str) -> tuple[bool, str]:
+        why = self._play_busy()
+        if why:
+            return False, why
+        text = self.files.get("sequences.ini")
+        if text is None:
+            return False, "no sequences.ini on the card"
+        src = text.decode("utf-8", "replace")
+        for t, n in enumerate(self.names):        # named joints, as the board's resolver takes them
+            if n:
+                src = re.sub(rf"(?im)^(\s*[sr]\d+\s*=\s*\d+\s+){re.escape(n)}(\s)", rf"\g<1>j{t + 1}\g<2>", src)
+        here = {k: self.j[k].sp for k in range(1, JOINTS + 1)}
+        speed = {k: float(self._get(k, "maxVel", 60)) for k in range(1, JOINTS + 1)}
+        seqs = {m.lower(): v for m, v in takeproc.read_sequences(src, here, speed).items()}
+        m = seqs.get(name.lower())
+        if m is None:
+            return False, f"no [sequence.{name}] in sequences.ini"
+        lanes = {k: m.track(k) for k in m.joints if 1 <= k <= JOINTS and self.used(k)}
+        if not lanes:
+            return False, f"[sequence.{name}] moves no joint that is set up"
+        return self._play_start(name, lanes, m.end)
+
+    def _play_start(self, name: str, lanes: dict, end: str) -> tuple[bool, str]:
+        if any(self.j[k].faulted for k in range(1, JOINTS + 1)):
+            return False, f"{name}: a fault is latched: clear it first"
+        for k in lanes:
+            J = self.j[k]
+            if not J.enabled:
+                return False, f"{name}: J{k} has torque off: enable it first"
+            if J.phase != "run":
+                return False, f"{name}: J{k} is parking or releasing"
+        lead_speed = float(self._key_ms("play.leadSpeed", 20))
+        lead = MIN_LEAD_S
+        for k, tr in lanes.items():
+            J = self.j[k]
+            J.follow, J.goal, J.follow_rate = True, J.sp, 0.0
+            lead = max(lead, abs(tr.v[0] - J.sp) / lead_speed)
+        self._streaming = False
+        self._sweeping = False
+        dur = max(tr.t[-1] for tr in lanes.values()) / 1000.0
+        mask = sum(1 << (k - 1) for k in lanes)
+        self._play = {"name": name, "lanes": lanes, "from": {k: self.j[k].sp for k in lanes}, "lead": lead,
+                      "t0": time.monotonic(), "dur": dur, "mask": mask, "end": end, "state": 2, "elapsed": 0.0}
+        if self._key_ms("log.auto", 0) and self._log["state"] == 0:
+            self._play["logging"] = self._log_start()[0]
+        msg = f"{name}: lead-in {lead:.1f} s, then {dur:.1f} s"
+        self._print("Play " + msg)
+        return True, msg
+
+    def _play_stop(self, why: str, arrive: bool = False) -> None:
+        """Playback finish(): the joints stop where they can, or (arrive: it ran to its end) go
+        on to its last pose (Joints::EndFollow)."""
+        pl, self._play = self._play, None
+        if not pl:
+            return
+        for k in pl["lanes"]:
+            J = self.j[k]
+            if J.follow:
+                J.follow = False
+                if not arrive:                     # stopPoint: where the setpoint can stop
+                    amax = float(self._get(k, "maxAcc", 240))
+                    J.goal = J.sp + (J.spv * abs(J.spv) / (2 * amax) if amax > 0 else 0.0)
+        if pl.get("logging"):
+            self._log_stop("play ended")
+        self._print(f"Play {pl['name']}: {why}")
+
+    def _play_tick(self, now: float) -> None:
+        pl = self._play
+        if not pl:
+            return
+        if any(not (self.j[k].enabled and self.j[k].follow) for k in pl["lanes"]):
+            self._play_stop("a joint stopped following: the others hold")
+            return
+        t = now - pl["t0"]
+        if pl["state"] == 2:
+            if t < pl["lead"]:
+                u = t / pl["lead"]
+                s, ds = u * u * (3 - 2 * u), 6 * u * (1 - u) / pl["lead"]
+                for k, tr in pl["lanes"].items():
+                    span = tr.v[0] - pl["from"][k]
+                    self._follow_goal(k, pl["from"][k] + span * s, span * ds)
+                return
+            pl["state"] = 3
+            pl["t0"] += pl["lead"]
+            t -= pl["lead"]
+        pl["elapsed"] = t
+        if t >= pl["dur"]:
+            for k, tr in pl["lanes"].items():
+                self._follow_goal(k, tr.v[-1], 0.0)
+            home = pl["end"] == "home"
+            self._play_stop("done", arrive=True)
+            if home:
+                self._action("home")
+            return
+        for k, tr in pl["lanes"].items():
+            self._follow_goal(k, tr.eval(t * 1000.0), tr.rate(t * 1000.0))
+
+    def _follow_goal(self, k: int, goal: float, rate: float) -> None:
+        """Joints::SetFollowGoal: clamped to the endpoints (no speed fed when clamped)."""
+        J = self.j[k]
+        lo, hi = self.limits(k)
+        J.goal = max(lo, min(hi, goal))
+        J.follow_rate = rate if J.goal == goal else 0.0
+
+    # logger
+    def _log_start(self) -> tuple[bool, str]:
+        lg = self._log
+        if lg["state"] == 1:
+            return False, "already logging"
+        if lg["state"]:
+            return False, "still writing the last log: turn every joint off first"
+        joints = [k for k in range(1, JOINTS + 1) if self.used(k)]
+        if not joints:
+            return False, "no joints to log"
+        hz = self._key_ms("log.rateHz", 100)
+        lg.update(state=1, rows=[], joints=joints, t0=time.monotonic(), next=time.monotonic(), period=1.0 / hz,
+                  hz=hz, cap=self._key_ms("log.maxSeconds", 30) * hz, file="", end="stopped")
+        msg = f"logging {len(joints)} joint(s) at {hz} Hz, up to {self._key_ms('log.maxSeconds', 30)} s"
+        self._print("LOG " + msg)
+        return True, msg
+
+    def _log_stop(self, why: str) -> None:
+        lg = self._log
+        if lg["state"] != 1:
+            return
+        lg["end"] = why.replace(" ", "_")
+        lg["state"] = 2 if lg["rows"] else 0
+
+    def _log_tick(self, now: float) -> None:
+        lg = self._log
+        if lg["state"] != 1 or now < lg["next"]:
+            return
+        lg["next"] += lg["period"]
+        if now - lg["next"] > lg["period"]:
+            lg["next"] = now + lg["period"]
+        follow = sum(1 << (k - 1) for k in range(1, JOINTS + 1) if self.j[k].follow)
+        age = int((now - self._host_ms) * 1000) if self._host_ms else 0
+        row = [int((now - lg["t0"]) * 1000), 5000, self.mode(), follow, min(age, 65535)]
+        for k in lg["joints"]:
+            J = self.j[k]
+            row += [round(J.goal, 1), round(J.eff, 1), round(J.sp, 1), round(J.spv), round(J.pos, 1), round(J.vel),
+                    round((J.sp - J.pos) * 0.02, 2), self.state(k)]
+        lg["rows"].append(row)
+        if len(lg["rows"]) >= lg["cap"]:
+            self._log_stop("full")
+
+    def _log_write(self) -> None:
+        lg = self._log
+        if lg["state"] != 2:
+            return
+        name = self._next_name("LOG")
+        cols = "ms,tickUs,mode,follow,hostAgeMs" + "".join(
+            f",j{k}.goal,j{k}.eff,j{k}.sp,j{k}.spVel,j{k}.pos,j{k}.vel,j{k}.tau,j{k}.state" for k in lg["joints"])
+        lines = [f"# app=CanBench-sim  robot=CanBench  log.rateHz={lg['hz']}  log.rows={len(lg['rows'])}  log.end={lg['end']}",
+                 cols] + [",".join(map(str, r)) for r in lg["rows"]]
+        self.files[name] = ("\n".join(lines) + "\n").encode()
+        lg.update(state=0, file=name)
+        self._print(f"LOG {name} written: {len(lg['rows'])} rows")
 
     # -- test helpers --------------------------------------------------------- #
     def fault(self, j: int, why: str = "test fault") -> None:
@@ -496,4 +1177,5 @@ class SimCanBench(Transport):
             if any(self.j[k].enabled for k in range(1, JOINTS + 1)):
                 for k in range(1, JOINTS + 1):
                     self.j[k].enabled = False
+                    self.j[k].phase = "run"
             self._streaming = False

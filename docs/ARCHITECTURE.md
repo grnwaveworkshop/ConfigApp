@@ -108,10 +108,13 @@ full reference is CanBench `docs/PROTOCOL.md`:
 
 ```
 <KJ>                  -> <KJ,count,enabledMask,mode>
-<KJ#>                 -> <KJ#,label,state,pos,min,max,home,goal>   joint # (1-6)
+<KJ#>                 -> <KJ#,label,state,pos,min,max,home,goal,note>   joint # (1-6)
+<KJN>                 -> <KJN,n1,...,n6>        names, "" = none (CanBench 0.5.0+; set as text keys, <KXS##,name>)
 <KJP,a,b,c,d,e,f>     -> <KJP,mask>             targets; empty field = leave that joint; clamped
 <KJE,mask>            -> <KJE,enabledMask,why>  torque on, starting from where each joint is
-<KJD,mask>            -> <KJD,enabledMask>      torque off
+<KJD,mask>            -> <KJD,enabledMask>      torque off (CanBench 0.5.0+: a soft release first)
+<KJL>                 -> <KJL,tables,blocked,status>  jointlimits.ini as loaded (CanBench 0.6.0+)
+<KFR/KFO/KFW/KFC/KFX> files on the SD card, as Orchestron (CanBench 0.6.0+: jointlimits.ini)
 <KJX>                 -> <KJX,1>                e-stop
 <KJZ,#>               -> <KJZ,#,zero> | <KE0,2> this angle becomes 0 deg
 ```
@@ -139,13 +142,17 @@ connection via `<KC>` + a `<KN##>` sweep; nothing is hardcoded client-side.
 | `cli.py` | Headless REPL for scripting/smoke tests |
 | `eventsini.py` | Orchestron's `events.ini` as an editable, round-trip-safe document (no UI, no I/O): rules (incl. named-button triggers and `cycle()`), buttons, modifiers, presets, activities, and the firmware's checks |
 | `events_page.py` | The Events tab: rule / button / modifier / activity editors, Learn and Capture, live inputs and button lights, fired markers, move up/down, robot load/save |
-| `joint_link.py` | `JointLink`: the connected robot's joints as plain data (`snapshot()`), state from telemetry; targets coalesced to 25 per second on a worker thread; enable, disable, e-stop, zero, actions |
-| `joints_page.py` | The Joints tab: torque switch, target slider, angle, torque / temperature and Zero per joint; Takes (Record, Play); commands on short-lived threads |
+| `joint_link.py` | `JointLink`: the connected robot's joints as plain data (`snapshot()`: also each joint's `maxVel` / `maxAcc` from the profile's `JOINT_SPEED_KEYS` / `JOINT_ACC_KEYS`), state from telemetry; targets coalesced to 25 per second on a worker thread; enable, disable, e-stop, zero, actions |
+| `joints_page.py` | The Joints tab: torque switch, target slider, angle, torque / temperature and Zero per joint; PC takes (Record, Play); commands on short-lived threads |
+| `board_panel.py` | The Joints tab's Board rows (CanBench 0.7.0+, shown when the robot answers `<KJR>`): record, play and log on the board (status polled twice a second), list and download the card (`<KFL>`, `<KFR>`), make a sequence from takes (`takeproc.process`), Import JSON from Motion Studio, upload `sequences.ini`, `seq:NAME`; card and file jobs on a thread, one at a time |
+| `takeproc.py` | Takes into sequences, no UI: `Track` (the five curves, the Python twin of CanBench `KeyTrack`), `Motion` (per-joint keys on one timeline), `smooth` (Gaussian-weighted local line, cutoff in Hz), `trim_still`, `simplify` (greedy worst-frame key insertion per joint to a tolerance, within the Sequencer's 256 steps and the editors' 200 poses and 0.1 s), `retime`, `trim`, `concat`, `layer`; `sequence_ini` / `put_sequence` / `read_sequences` (the board's step rules) and `motion_json` / `motion_from_json` (Motion Studio); `py takeproc.py REC_001.csv ...` from the command line |
 | `takes.py` | Takes: `TakeRecorder` keeps p1..pN from every frame (via `JointLink.add_listener`) and saves `takes/<robot>/REC_NNN.csv` in Orchestron's take format (`ms,j1,...`, tenths of a degree); `TakePlayer` sends a take as targets at 50 Hz after a slow move to its first pose |
-| `webbridge.py` | `WebBridge`: HTTP on 127.0.0.1 (ThreadingHTTPServer). Serves a page at `/` and `web/bridge.html` at `/test`, and the `/api/*` calls on the shared `JointLink`. Other web origins get 403 unless allowed |
-| `bridge.py` | The web bridge without the GUI: `--port COMx`, `--sim`, `--list`, `--http PORT`, `--page`, `--allow-origin` |
-| `sim_canbench.py` | `SimCanBench`: a `Transport` that answers like CanBench (six simulated joints), keys read from `../CanBench/src/ConfigParams.def` |
-| `tests/` | `py -m unittest discover tests`: the events.ini model, file commands, text keys and the console text against simulated robots |
+| `webbridge.py` | `WebBridge`: HTTP on 127.0.0.1 (ThreadingHTTPServer). Serves a page at `/` and `web/bridge.html` at `/test`, and the `/api/*` calls on the shared `JointLink`. Other web origins get 403 unless allowed. `read_only`: only state, disable and e-stop. `/api/state` adds a `bridge` block (version, readOnly, targetHz, targetsSent, keepalivesSent) |
+| `bridge.py` | The web bridge without the GUI: `--port COMx`, `--sim`, `--list`, `--http PORT`, `--page`, `--allow-origin`, `--read-only`, `--save-ini FILE` (the robot's settings + `sim.jN.pos`), `--sim-ini FILE` |
+| `sim_canbench.py` | `SimCanBench`: a `Transport` that answers like CanBench (six simulated joints), keys read from `../CanBench/src/ConfigParams.def`; `load_ini()` takes a config.ini's settings and start angles; a pretend SD card for `<KF…>` and `jointlimits.ini` (0.23.0); the board's recorder, player (follow law, lead-in, arrive at the end, `sequences.ini` by the board's rules), logger, `<KJR>`, `<KFL>` and the torque-on refusals (0.24.0) |
+| `envelope.py` | Coupled limits: `jointlimits.ini` parse / format, `learn()` from recorded poses, `apply()` the per-tick rule (the reference for CanBench `src/JointLimits.cpp`) |
+| `limits_page.py` | The Limits tab: record, learn, map, send / read `jointlimits.ini` |
+| `tests/` | `py -m unittest discover tests`: the events.ini model, file commands, text keys and the console text against simulated robots; `test_takeproc` (curves, smoothing, simplify, joining, the ini and JSON round trips), `test_board_takes` (record, play, sequences, the log on the simulated board), `test_board_panel` (the Board rows without a window) |
 
 ## Config paging is fully generic
 

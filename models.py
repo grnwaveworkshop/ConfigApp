@@ -147,3 +147,34 @@ class JointInfo:
     home: float
     goal: float
     note: str = ""          # fault / bad-config reason, else "last fault: ..." (CanBench 0.1.0+ after 2026-11-28)
+    name: str = ""          # joint.jN.name from <KJN> (CanBench 0.5.0+), "" = none
+
+
+@dataclass
+class BoardTakes:
+    """<KJR> (CanBench 0.7.0+): the board's recorder, player and logger."""
+    rec_state: int          # 0 idle, 1 recording, 2 waiting for every joint off to write, 3 writing
+    rec_frames: int
+    rec_ms: int
+    rec_file: str           # the last take written, "REC/REC_005.csv", "" = none since power-up
+    play_state: int         # 0 idle, 1 loading, 2 lead-in, 3 playing
+    play_name: str          # "REC_005.csv" or a sequence's name, "" = idle
+    play_ms: int
+    play_dur_ms: int
+    play_mask: int
+    log_state: int          # as rec_state
+    log_rows: int
+    log_file: str
+
+    REC_STATES = ("idle", "recording", "waiting for torque off to write", "writing")
+    PLAY_STATES = ("idle", "loading", "lead-in", "playing")
+
+    def summary(self) -> str:
+        rec = self.REC_STATES[self.rec_state] if 0 <= self.rec_state < 4 else str(self.rec_state)
+        play = self.PLAY_STATES[self.play_state] if 0 <= self.play_state < 4 else str(self.play_state)
+        log = self.REC_STATES[self.log_state] if 0 <= self.log_state < 4 else str(self.log_state)
+        parts = [f"rec {rec}" + (f" {self.rec_frames} frames ({self.rec_ms / 1000:.1f} s)" if self.rec_state else "")]
+        parts.append(f"play {play}" + (f" {self.play_name} {self.play_ms / 1000:.1f}/{self.play_dur_ms / 1000:.1f} s"
+                                       if self.play_state else ""))
+        parts.append(f"log {log}" + (f" {self.log_rows} rows" if self.log_state else ""))
+        return ", ".join(parts)

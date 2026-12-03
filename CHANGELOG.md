@@ -10,6 +10,125 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-03
+
+CanBench 0.7.0's takes, sequences and logs on the board, and the PC side that turns takes into
+sequences: smooth, simplify to keys, join, edit in Motion Studio, upload, play on the board's
+Sequencer. Tested on the simulated board, not yet on the arm.
+
+### Added
+- **Board rows on the Joints tab** (`board_panel.py`, shown when the robot answers `<KJR>`):
+  Record / Play last take / Log / Stop on the board with its status; the card's takes and logs
+  (List, Download to `takes/<robot>/board_REC_NNN.csv` or `takes/<robot>/logs/`, Play on board);
+  a sequence from the picked take or several joined (Smooth Hz, Tolerance, Curve, Name, Process →
+  `[sequence.NAME]` in `takes/<robot>/sequences.ini` + `NAME.json`), Motion Studio, Import JSON,
+  Upload sequences.ini, Play sequence. Card and file jobs run on a thread, one at a time.
+- **`takeproc.py`** (no UI; also a command line): `Track` (linear, ease, catmull, pchip, natural:
+  the same numbers as CanBench's `KeyTrack` to 1e-5), `Motion` (each joint's own keys on one
+  timeline), `smooth` (Gaussian-weighted local line, cutoff in Hz), `trim_still`, `simplify`
+  (adds the worst frame's key until every joint is within the tolerance, inside the Sequencer's
+  256 steps, the editors' 200 poses and 0.1 s; a joint that never moves is left out; says what
+  stopped it short), `retime`, `trim`, `concat` (joined with a gap; a joint a part doesn't move
+  holds), `layer` (some joints from another take), `sequence_ini` / `put_sequence` (replace or add
+  a `[sequence.NAME]`), `read_sequences` (a sequence as the board builds it), `motion_json` /
+  `motion_from_json` (Motion Studio's sequence format).
+- `client.card_files()` (`<KFL>`), `client.board_takes()` (`<KJR>`, `models.BoardTakes` with
+  `summary()`); `takes.parse_take(text)`; `JointLink.board_takes()`, `card_files()`, `read_card()`,
+  `write_card()`.
+- `SimCanBench` mirrors CanBench 0.7.0: the recorder (RAM, written after torque off), the player
+  (lead-in, follow law, arrive at the end, `sequences.ini` by the board's rules, named joints),
+  the logger, `<KJR>`, `<KFL>`, uploads and the listing refused with torque on, mode 6 PLAY,
+  the Takes actions; reports 0.7.0.
+- Tests: `test_takeproc.py` (23), `test_board_takes.py` (7), `test_board_panel.py` (3).
+
+### Changed
+- The Joints tab's own Takes row is labelled **PC takes** (recorded through the PC).
+- File error 4 reads "the SD card is busy (no card, MTP mode, a recording running, or CanBench: a
+  joint has torque on)".
+
+## [0.23.0] - 2026-12-01
+
+CanBench 0.6.0's coupled joint limits: learn the arm's safe envelope from a recording, check it on
+a map, send it as `jointlimits.ini`. Tested on the simulated board, not yet on the arm.
+
+### Added
+- **Limits tab** (`limits_page.py`, CanBench profile `JOINT_LIMITS`): pick the lead and follower
+  (e.g. shoulder and elbow), Record with torque off (the Joints tab's take recorder) while moving
+  the arm through every safe pose, tick the takes, Learn. The map shows the recorded poses, the
+  learned band and where the arm is now; the file text can be edited; Send to robot, Read from
+  robot, Remove limits; the robot's status (`<KJL>`) every 3 s.
+- **`envelope.py`**: `jointlimits.ini` parse / format (exactly as the firmware), `learn()` (5° slices
+  of the lead, the follower's highest and lowest angle in each, pulled in by a margin, simplified to
+  16 points without ever going outside the learned edge), and `apply()`, the per-tick rule the
+  firmware runs (CanBench `src/JointLimits.cpp` is a port: hold, push, outside-the-band, unknown
+  angles, a bad file).
+- `client.joint_limits()` (`<KJL>`); `JointLink.limits_status()`, `read_limits()`, `write_limits()`.
+- `SimCanBench` mirrors 0.6.0: `<KF…>` files (a pretend SD card), `jointlimits.ini` loaded and
+  applied every 5 ms step, `<KJL>`, the `limits` action, notes ("held by limit.1", "folded by
+  limit.1"), enable refused with a bad file; reports 0.6.0.
+- Tests: `test_envelope.py` (20: the file, the band, push / hold / outside / unknown, a 4 s walk
+  that never leaves the band, learning), `test_limits_page.py` (2: the tab without a window, learn,
+  send, read back, remove), 3 more in `test_canbench.py` (upload and read back, shoulder pushes the
+  elbow and the elbow holds, a bad file blocks enabling).
+
+### Changed
+- The simulated board steps all joints together (limits first, then each joint) instead of one
+  joint at a time.
+
+## [0.22.0] - 2026-11-30
+
+CanBench 0.5.0's joint names, Park, Set home here and soft Disable. Tested on the simulated board,
+not yet on the arm.
+
+### Added
+- **Joint names:** `client.joint_names()` (`<KJN>`); `JointInfo.name`; the Joints tab shows a named
+  joint's name above its label; `/api/state` joints carry `name` ("" = none); take files name the
+  columns `J2_shoulder` (`rec.names`). Names are set on the Config tab, page `joint`, as text keys
+  (CanBench answers BallBot's `<KX>` set). Only profiles with `JOINT_NAMES = True` ask (CanBench), so
+  RX-80B isn't sent `<KJN>`. `bridge.py --save-ini` writes the names and `--sim-ini` reads them.
+- **Joints tab buttons** (CanBench profile `JOINT_BUTTONS`): **Park** and **Set home here**; Park on
+  the dashboard controls too. Robot mode 5 PARK in the profile, JointLink and the dashboard.
+- `SimCanBench` mirrors 0.5.0: names (`<KX>`, `<KXS>`, `<KJN>`, `set_name()`), `park`, `sethome`, the
+  soft release on Disable, Enable taking a releasing joint back, mode 5, phase notes; reports 0.5.0.
+- Tests: names as text keys and their rules, Set home with torque off, Park then release, Disable's
+  soft release and Enable taking it back, names in `/api/state` (5 tests).
+
+### Changed
+- `set_text()` shows the robot's reason when it sends one (`<KE##,2,why>`, CanBench), else BallBot's
+  rule as before.
+- The read-only bridge test waits for the soft release before checking every joint is off.
+- Joints tab help: names are on the Config tab; Disable lets go softly, E-STOP drops at once.
+
+## [0.21.0] - 2026-11-29
+
+What the lamp configurator's Play on robot (configurator v29) needs from the web bridge: the robot's
+own limiter, a read-only mode for watching a real board, and a simulated board with the real one's
+settings. Not yet run against a board with torque on.
+
+### Added
+- `/api/state`: each joint has `maxVel` (deg/s) and `maxAcc` (deg/s², 0 = no limit), the robot's
+  limiter settings as last read or set (`None` where the profile has no such key). The configurator's
+  pre-flight check runs the robot's limiter on the sequence with them. New profile key
+  `JOINT_ACC_KEYS` (CanBench: `joint.jN.maxAcc`).
+- `/api/state` `bridge` block: `readOnly`, `targetHz`, `targetsSent`, `keepalivesSent`, so a page can
+  measure how many targets reached the robot.
+- `bridge.py --read-only` (`WebBridge(read_only=True)`): `/api/state`, `/api/disable` and
+  `/api/estop` work; `/api/targets`, `/api/enable`, `/api/zero` and `/api/action` get 403. For
+  watching a real board (Follow robot) with no way to move it.
+- `bridge.py --save-ini FILE`: writes the robot's settings (`key = value`, raw, as on the SD card) and
+  each joint's angle (`sim.jN.pos`, tenths of a degree). Reads only.
+- `bridge.py --sim canbench --sim-ini FILE` and `SimCanBench.load_ini()`: the simulated board takes a
+  CanBench config.ini's settings (endpoints, speed limits, joints on/off) and `sim.jN.pos` start
+  angles, e.g. a file written by `--save-ini` from the real board.
+- Tests: limiter fields and counters in `/api/state`, the read-only bridge, `--save-ini` then
+  `--sim-ini` (3 tests).
+
+### Fixed
+- The bridge read a POST's body only after the origin check, so a 403 went out before the body was
+  read and Windows could reset the connection before the client read the reply.
+  `test_bridge_refuses_other_origins` failed 2 runs in 11 that way. It now reads the body first; 12 runs
+  in a row passed.
+
 ## [0.20.0] - 2026-11-29
 
 Record a robot's joints while you move it by hand, and play the take back.

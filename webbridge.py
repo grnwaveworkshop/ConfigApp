@@ -17,6 +17,11 @@ CORS, private-network access) is in the way.
 Other origins: refused (403) unless listed with --allow-origin. A web page you happen to have
 open can otherwise send a "simple" POST to localhost without asking; the Origin check stops that.
 
+Read-only (`read_only=True`, bridge.py --read-only): watch a robot without being able to move it.
+/api/state works; /api/disable and /api/estop work (they only take torque off); targets, enable,
+zero and actions are refused with 403. /api/state's "bridge" block says readOnly, and counts the
+targets and keep-alives sent so far (targetsSent, keepalivesSent) at targetHz.
+
 Used by `py app.py --bridge` (inside the GUI, sharing its connection) and `py bridge.py`
 (headless, or --sim for a pretend robot).
 """
@@ -33,15 +38,17 @@ from protocol import ProtocolError
 
 DEFAULT_PORT = 8765
 BUILTIN_PAGE = Path(__file__).resolve().parent / "web" / "bridge.html"
+_READ_ONLY_POSTS = ("/api/disable", "/api/estop")   # all a read-only bridge accepts: torque off
 
 
 class WebBridge:
     def __init__(self, link: JointLink, port: int = DEFAULT_PORT, page: Path | None = None,
-                 allow_origins: list[str] | None = None, version: str = "") -> None:
+                 allow_origins: list[str] | None = None, version: str = "", read_only: bool = False) -> None:
         self.link = link
         self.port = port
         self.page = page
         self.version = version
+        self.read_only = read_only
         self.allow = {o.rstrip("/") for o in (allow_origins or [])}
         self.allow |= {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
         self.requests = 0
@@ -136,17 +143,23 @@ class _Handler(BaseHTTPRequestHandler):
             if not self._origin_ok():
                 return self._json(HTTPStatus.FORBIDDEN, {"error": "origin not allowed"})
             snap = self.bridge.link.snapshot()
-            snap["bridge"] = {"version": self.bridge.version, "port": self.bridge.port}
+            link = self.bridge.link
+            snap["bridge"] = {"version": self.bridge.version, "port": self.bridge.port,
+                              "readOnly": self.bridge.read_only, "targetHz": link.target_hz,
+                              "targetsSent": link.targets_sent, "keepalivesSent": link.keepalives_sent}
             return self._json(HTTPStatus.OK, snap)
         self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
 
     def do_POST(self) -> None:  # noqa: N802
         self.bridge.requests += 1
+        body = self._body()     # read it first, even to refuse: a reply before the body can reset the connection
         if not self._origin_ok():
             return self._json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "origin not allowed"})
         link = self.bridge.link
         path = self.path.split("?", 1)[0]
-        body = self._body()
+        if self.bridge.read_only and path not in _READ_ONLY_POSTS:
+            return self._json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "read-only bridge (--read-only): "
+                                                     "only Disable and E-stop"})
         try:
             if path == "/api/targets":
                 deg = body.get("deg")

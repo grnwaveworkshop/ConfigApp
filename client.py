@@ -19,7 +19,7 @@ from collections.abc import Callable
 
 import models
 import profiles
-from models import JointInfo, ParamInfo, ProfilerStatus, ProfileSection, TelemetryFrame, TextInfo
+from models import BoardTakes, JointInfo, ParamInfo, ProfilerStatus, ProfileSection, TelemetryFrame, TextInfo
 from protocol import CATEGORY, Protocol, ProtocolError, split_frame
 from transport import Transport
 
@@ -29,7 +29,7 @@ _ERR = CATEGORY + "E"
 FILE_ERRORS = {
     1: "this firmware has no file commands",
     3: "the robot doesn't allow that file",
-    4: "the SD card is busy (no card, MTP mode, or a recording is running)",
+    4: "the SD card is busy (no card, MTP mode, a recording running, or CanBench: a joint has torque on)",
     5: "the upload was refused (too big, or it arrived damaged)",
     6: "writing the SD card failed (the old file was kept)",
 }
@@ -198,6 +198,23 @@ class RobotClient:
                          home=int(args[5]) / 10.0, goal=int(args[6]) / 10.0,
                          note=",".join(args[7:]).strip())
 
+    def joint_names(self) -> list[str]:
+        """<KJN> -> each joint's name (joint.jN.name, "" = none). [] from firmware without names
+        (CanBench before 0.5.0, RX-80B), which answers with an error frame."""
+        tag, args = split_frame(self.proto.request(f"{CATEGORY}JN"))
+        if tag != CATEGORY + "JN":
+            return []
+        return [a.strip() for a in args]
+
+    def joint_limits(self) -> tuple[int, int, str] | None:
+        """<KJL> -> (tables, blocked joint mask, status): jointlimits.ini as the robot loaded it.
+        status is "ok", "none" or "line N: why" (then every joint is blocked). None from firmware
+        without coupled limits (CanBench before 0.6.0)."""
+        tag, args = split_frame(self.proto.request(f"{CATEGORY}JL"))
+        if tag != CATEGORY + "JL" or len(args) < 3:
+            return None
+        return int(args[0]), int(args[1]), ",".join(args[2:]).strip()
+
     def joint_targets(self, degrees: list[float | None]) -> int:
         """<KJP,...> - goals in degrees for J1..Jn (None = leave that joint alone). Returns the
         mask of enabled joints that took one; the robot clamps each to its endpoints."""
@@ -269,7 +286,9 @@ class RobotClient:
             raise ProtocolError("a text value can't contain < > or ,")
         tag, args = split_frame(self.proto.request(f"{CATEGORY}XS{text_id},{value}", timeout=3.0))
         if tag.startswith(_ERR):
-            raise ProtocolError(f"{value!r} refused (letters, digits, - _ . only, at most 31)")
+            # CanBench says why after the code (KE##,2,why); BallBot sends the code only
+            why = ",".join(args[1:]).strip() or "letters, digits, - _ . only, at most 31"
+            raise ProtocolError(f"{value!r} refused ({why})")
         if tag != f"{CATEGORY}XS{text_id}" or len(args) < 2:
             raise ProtocolError(f"bad <KXS{text_id}> reply: {tag},{args}")
         return args[0] == "1", args[1], ",".join(args[2:]).strip()
@@ -306,6 +325,27 @@ class RobotClient:
             r = self._file_request(f"{CATEGORY}FL{i}")
             out.append(",".join(r[1:]))
         return out
+
+    def card_files(self) -> list[tuple[str, int]]:
+        """<KFL> + <KFL##> (CanBench 0.7.0+): the files ConfigApp may read on the card, as (name,
+        bytes): REC/REC_NNN.csv takes, LOG/LOG_NNN.csv logs, the .ini files. CanBench refuses the
+        listing (ProtocolError, "busy") while a joint has torque on: a folder scan can stall it."""
+        reply = self._file_request(f"{CATEGORY}FL")
+        out = []
+        for i in range(int(reply[1])):
+            r = self._file_request(f"{CATEGORY}FL{i}")
+            if len(r) >= 3 and r[-1].isdigit():
+                out.append((",".join(r[1:-1]), int(r[-1])))
+        return out
+
+    def board_takes(self) -> BoardTakes | None:
+        """<KJR> (CanBench 0.7.0+): the board's recorder, player and logger. None from firmware
+        without them (an error frame)."""
+        tag, args = split_frame(self.proto.request(f"{CATEGORY}JR"))
+        if tag != CATEGORY + "JR" or len(args) < 12:
+            return None
+        n = [int(a) if a.lstrip("-").isdigit() else 0 for a in args]
+        return BoardTakes(n[0], n[1], n[2], args[3], n[4], args[5], n[6], n[7], n[8], n[9], n[10], args[11])
 
     def read_file(self, name: str, progress: Callable[[int, int], None] | None = None) -> bytes | None:
         """<KFR> in 96-byte chunks. None if the file doesn't exist on the card."""

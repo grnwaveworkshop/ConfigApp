@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import profiles  # noqa: E402
 from client import RobotClient  # noqa: E402
 from joint_link import JointLink  # noqa: E402
+from protocol import ProtocolError  # noqa: E402
 from sim_canbench import SimCanBench  # noqa: E402
 from webbridge import WebBridge  # noqa: E402
 
@@ -96,6 +97,114 @@ class CanBenchClientTest(unittest.TestCase):
             self.assertIn(k, fr.raw)
         self.assertEqual(fr.mode_name, "IDLE")
         self.assertEqual(int(fr.get("st1")), 2)
+
+    def test_joint_names_are_text_keys(self) -> None:
+        # CanBench 0.5.0: joint.jN.name through BallBot's <KX> text keys, read back in one <KJN>
+        self.assertEqual(self.bot.joint_names(), [""] * 6)
+        texts = self.bot.texts()
+        self.assertEqual([t.key for t in texts], [f"joint.j{j}.name" for j in range(1, 7)])
+        self.assertEqual(texts[1].group, "joint")
+        self.assertEqual(self.bot.set_text(1, "shoulder"), (True, "shoulder", ""))
+        self.assertEqual(self.bot.set_text(2, "elbow")[1], "elbow")
+        self.assertEqual(self.bot.joint_names(), ["", "shoulder", "elbow", "", "", ""])
+        for bad, why in (("wrist pitch", "no spaces"), ("SHOULDER", "another joint"), ("x" * 16, "15")):
+            with self.assertRaises(ProtocolError) as e:
+                self.bot.set_text(3, bad)
+            self.assertIn(why, str(e.exception))
+        self.assertEqual(self.bot.set_text(1, "")[1], "")      # empty = no name
+        self.assertEqual(self.bot.joint_names()[1], "")
+
+    def test_set_home_here_works_with_torque_off(self) -> None:
+        self.sim.hand_move(2, 42.04)               # the arm put in its resting pose by hand
+        self.sim.hand_move(5, 95.0)                # outside J5's endpoints (-80..80): skipped
+        ok, msg = self.bot.run_action("sethome")
+        self.assertTrue(ok)
+        self.assertIn("J2 home 42.0", msg)
+        self.assertIn("J5 at 95.0 is outside its endpoints", msg)
+        self.assertEqual(self.bot.get("joint.j2.home"), 420)
+        self.assertEqual(self.bot.joint(2).home, 42.0)
+
+    def test_park_goes_home_then_releases(self) -> None:
+        self.bot.set("park.releaseMs", 200)
+        self.bot.set("park.speed", 90)
+        self.bot.set("joint.j1.home", 300)          # 30 deg
+        self.bot.joint_enable(0b11)
+        ok, msg = self.bot.run_action("park:1")
+        self.assertTrue(ok, msg)
+        self.assertEqual(self.bot.joints()[2], 5)           # mode PARK
+        self.assertIn("parking", self.bot.joint(1).note)
+        # the host can't grab a parking joint; J2 isn't parking and takes its target
+        self.assertEqual(self.bot.joint_targets([0.0, 5.0, None, None, None, None]), 0b10)
+        self.assertTrue(wait_for(lambda: self.bot.joint(1).note.startswith("releasing"), timeout=3.0))
+        self.assertAlmostEqual(self.bot.joint(1).pos, 30.0, delta=0.5)
+        self.assertTrue(wait_for(lambda: self.bot.joints()[1] == 0b10, timeout=3.0))   # J1 off, J2 still on
+        self.assertEqual(self.bot.joint(1).state, 2)
+
+    def test_disable_releases_softly_and_enable_takes_it_back(self) -> None:
+        self.bot.set("park.releaseMs", 1000)
+        self.bot.joint_enable(1)
+        self.assertEqual(self.bot.joint_disable(1), 1)        # still on: releasing
+        self.assertEqual(self.bot.joint(1).note, "releasing: stiffness fading")
+        on, _why = self.bot.joint_enable(1)                   # taken back, holding
+        self.assertEqual(on, 1)
+        self.assertEqual(self.bot.joint(1).note, "")
+        self.bot.joint_disable(1)
+        self.assertTrue(wait_for(lambda: self.bot.joints()[1] == 0, timeout=3.0))
+        self.bot.set("park.releaseMs", 0)                     # 0: off at once, as before 0.5.0
+        self.bot.joint_enable(1)
+        self.assertEqual(self.bot.joint_disable(1), 0)
+
+    # -- coupled limits (0.6.0): jointlimits.ini over <KF>, enforced every step ------------ #
+    LIMITS = ("[limit.1]\nlead = 2\nfollower = 3\n"
+              "-20 -160 40\n20 -160 75\n40 -160 120\n200 -160 120\n")
+
+    def _band_hi(self, s: float) -> float:
+        import envelope
+        return envelope.parse(self.LIMITS).tables[0].band(s)[1]
+
+    def test_limits_upload_and_read_back(self) -> None:
+        self.assertEqual(self.bot.joint_limits(), (0, 0, "none"))
+        self.bot.write_file("jointlimits.ini", self.LIMITS.encode())
+        self.assertEqual(self.bot.joint_limits(), (1, 0, "ok"))
+        self.assertEqual(self.bot.read_file("jointlimits.ini").decode(), self.LIMITS)
+        self.assertIn("joint.j2.min", self.bot.read_file("config.ini").decode())
+        with self.assertRaises(ProtocolError):
+            self.bot.write_file("config.ini", b"x = 1\n")      # config.ini is written by <KW> only
+
+    def test_shoulder_pushes_the_elbow_in(self) -> None:
+        self.bot.set("safety.hostTimeoutMs", 0)               # one target per move, no keep-alive here
+        self.bot.write_file("jointlimits.ini", self.LIMITS.encode())
+        self.bot.joint_enable(0b110)
+        self.bot.joint_targets([None, 100.0, None, None, None, None])
+        self.assertTrue(wait_for(lambda: abs(self.bot.joint(2).pos - 100) < 0.5, timeout=4.0))
+        self.bot.joint_targets([None, None, 110.0, None, None, None])
+        self.assertTrue(wait_for(lambda: abs(self.bot.joint(3).pos - 110) < 0.5, timeout=4.0))
+        # only the shoulder is moved, to 0: the elbow folds to the edge for it
+        worst = 0.0
+        self.bot.joint_targets([None, 0.0, None, None, None, None])
+        end = time.time() + 4.0
+        while time.time() < end and abs(self.sim.j[2].sp) > 0.05:
+            worst = max(worst, self.sim.j[3].sp - self._band_hi(self.sim.j[2].sp))
+            time.sleep(0.01)
+        self.assertAlmostEqual(self.sim.j[2].sp, 0.0, delta=0.1)
+        self.assertLess(worst, 1.0)                           # never out of the band (one step's motion)
+        self.assertTrue(wait_for(lambda: abs(self.sim.j[3].sp - 57.5) < 0.2, timeout=2.0))
+        # the elbow opened again is held at the edge
+        self.bot.joint_targets([None, None, 120.0, None, None, None])
+        time.sleep(0.4)
+        self.assertAlmostEqual(self.sim.j[3].sp, 57.5, delta=0.2)
+        self.assertEqual(self.bot.joint(3).note, "held by limit.1")
+
+    def test_bad_limits_block_every_joint(self) -> None:
+        self.bot.write_file("jointlimits.ini", b"[limit.1]\nlead = 2\nfollower = 3\n0 -30 40\n10 50 40\n")
+        n, blocked, status = self.bot.joint_limits()
+        self.assertEqual((n, blocked), (0, 0x3F))
+        self.assertEqual(status, "line 5: follower min is above max")
+        on, why = self.bot.joint_enable(1)
+        self.assertEqual(on, 0)
+        self.assertIn("jointlimits.ini has an error", why)
+        self.bot.write_file("jointlimits.ini", b"")           # an empty file: no limits, nothing blocked
+        self.assertEqual(self.bot.joint_limits(), (0, 0, "none"))
 
     def test_fault_note_kept_through_clear(self) -> None:
         self.assertEqual(self.bot.joint(2).note, "")
@@ -278,6 +387,89 @@ class JointLinkAndBridgeTest(unittest.TestCase):
         with urllib.request.urlopen(self.base + "/test", timeout=3) as r:
             html = r.read().decode()
         self.assertIn("CanBench joints", html)
+
+    def test_state_has_the_limiter_and_counters(self) -> None:
+        # the configurator's pre-flight reads each joint's speed and acceleration limit from here
+        self.bot.set("joint.j2.maxVel", 45)
+        code, s, _ = self._req("/api/state")
+        self.assertEqual(code, 200)
+        self.assertEqual(s["joints"][0]["maxVel"], 180.0)     # the sim-bench preset
+        self.assertEqual(s["joints"][0]["maxAcc"], 720.0)
+        self.assertEqual(s["joints"][1]["maxVel"], 45.0)      # as last set
+        b = s["bridge"]
+        self.assertFalse(b["readOnly"])
+        self.assertEqual(b["targetHz"], 25)
+        self.link.enable(1)
+        self._req("/api/targets", {"deg": [4, None, None, None, None, None]})
+        self.assertTrue(wait_for(lambda: self._req("/api/state")[1]["bridge"]["targetsSent"] > b["targetsSent"]))
+
+    def test_names_reach_the_bridge_state(self) -> None:
+        self.bot.set_text(1, "shoulder")
+        self.link.refresh_table()
+        code, s, _ = self._req("/api/state")
+        self.assertEqual(code, 200)
+        self.assertEqual([j["name"] for j in s["joints"]][:3], ["", "shoulder", ""])
+        self.assertEqual(s["joints"][1]["label"], "J2 sim")       # the label is unchanged
+
+    def test_read_only_bridge_moves_nothing(self) -> None:
+        self.link.enable(1)
+        here = self.bot.joint(1).goal
+        self.bridge.read_only = True
+        for path, body in (("/api/targets", {"deg": [25]}), ("/api/enable", {"mask": 63}),
+                           ("/api/zero", {"joint": 1}), ("/api/action", {"command": "home"})):
+            code, r, _ = self._req(path, body)
+            self.assertEqual(code, 403, path)
+            self.assertFalse(r["ok"])
+        time.sleep(0.15)
+        self.assertAlmostEqual(self.bot.joint(1).goal, here, delta=0.05)
+        code, s, _ = self._req("/api/state")
+        self.assertEqual(code, 200)
+        self.assertTrue(s["bridge"]["readOnly"])
+        code, r, _ = self._req("/api/disable", {"mask": 63})     # torque off still works
+        self.assertEqual(code, 200)
+        # after the soft release (park.releaseMs, 1.5 s by default)
+        self.assertTrue(wait_for(lambda: self.bot.joints()[1] == 0, timeout=5.0))
+        code, r, _ = self._req("/api/estop", {})
+        self.assertEqual(code, 200)
+
+
+class SimIniTest(unittest.TestCase):
+    """bridge.py --save-ini on one board, --sim-ini on the sim: the sim then has that board's joints."""
+
+    def test_save_then_load(self) -> None:
+        import tempfile
+
+        import bridge
+        real = SimCanBench()                     # stands in for the real board
+        real._set_key("joint.j3.enabled", 0)
+        real._set_key("joint.j1.min", -1200)
+        real._set_key("joint.j1.max", 1200)
+        real._set_key("joint.j1.maxVel", 701)
+        real.j[2].pos = real.j[2].sp = real.j[2].goal = -132.2
+        bot = RobotClient(real)
+        bot.open()
+        try:
+            bot.refresh_params()
+            link = JointLink()
+            self.assertTrue(link.attach(bot))
+            with tempfile.TemporaryDirectory() as d:
+                path = Path(d) / "bench.ini"
+                n = bridge.save_ini(bot, link, path, "test")
+                self.assertGreater(n, 50)
+                text = path.read_text(encoding="utf-8")
+                self.assertIn("joint.j1.maxVel = 701", text)
+                self.assertIn("sim.j2.pos = -1322", text)
+                sim = SimCanBench()
+                self.assertGreater(sim.load_ini(path), 50)
+            link.close()
+        finally:
+            bot.close()
+            profiles.active = profiles.base
+        self.assertEqual(sim.limits(1), (-120.0, 120.0))
+        self.assertEqual(sim._get(1, "maxVel"), 701)
+        self.assertFalse(sim.used(3))
+        self.assertAlmostEqual(sim.j[2].pos, -132.2)
+        self.assertEqual(sim.state(3), 0)
 
 
 if __name__ == "__main__":

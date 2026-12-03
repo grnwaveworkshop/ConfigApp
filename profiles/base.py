@@ -23,6 +23,7 @@ DASHBOARD_CONTROLS: list[str] = []
 
 # Joints tab (joints_page.py), for a profile with JOINTS (a robot that answers <KJ>). Defaults:
 JOINT_SPEED_KEYS: dict[int, str] = {}           # joint -> the setting its Speed slider sets
+JOINT_ACC_KEYS: dict[int, str] = {}             # joint -> its acceleration-limit setting (web bridge /api/state)
 JOINT_ID_KEYS: dict[int, str] = {}              # joint -> its CAN id setting: the CAN id + Set column
 JOINT_TORQUE = False                            # telemetry t#/c#: the N.m / C column
 JOINT_ZERO = False                              # <KJZ>: the Zero column

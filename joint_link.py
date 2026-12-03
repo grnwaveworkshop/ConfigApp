@@ -33,7 +33,13 @@ TARGET_HZ = 25              # most target frames per second (the robot's limiter
 KEEPALIVE_S = 0.2           # resend the last pose this often while enabled (robot host timeout 0.5 s)
 TABLE_REFRESH_S = 2.0
 STATES = {0: "off", 1: "no reply", 2: "ready", 3: "enabled", 4: "fault", 5: "bad config"}
-MODES = {0: "idle", 1: "enabled", 2: "live", 3: "fault", 4: "sweep"}   # CanBench's; others: the profile's
+MODES = {0: "idle", 1: "enabled", 2: "live", 3: "fault", 4: "sweep", 5: "park"}   # CanBench's; others: the profile's
+
+
+def _setting(bot: RobotClient | None, key: str | None) -> float | None:
+    """A setting in its display units (raw / the firmware's scale), as last read; None if unknown."""
+    p = bot.params.get(key) if bot is not None and key else None
+    return None if p is None else p.value / (p.fw_scale or 1)
 
 
 class JointLink:
@@ -163,9 +169,13 @@ class JointLink:
         try:
             head = bot.joints()
             rows = [bot.joint(i) for i in range(1, n + 1)]
+            # <KJN> only where the profile says the robot has it (RX-80B would time out on it)
+            names = bot.joint_names() if getattr(profiles.active, "JOINT_NAMES", False) else []
         except ProtocolError as e:
             self.last_error = str(e)
             return
+        for r in rows:
+            r.name = names[r.n - 1] if r.n <= len(names) else ""
         with self._lock:
             if head:
                 self._count, self._mask, self._mode = head
@@ -283,6 +293,43 @@ class JointLink:
         """<KW>: write config.ini to the SD card."""
         return self._need().save()
 
+    # -- coupled limits (CanBench 0.6.0, jointlimits.ini) --------------------------- #
+    def limits_status(self) -> tuple[int, int, str] | None:
+        """<KJL>: (tables, blocked joint mask, "ok" / "none" / "line N: why"); None without limits."""
+        return self._need().joint_limits()
+
+    def read_limits(self) -> str | None:
+        """jointlimits.ini from the robot's SD card (<KFR>); None if there is none."""
+        data = self._need().read_file("jointlimits.ini")
+        return None if data is None else data.decode("utf-8", "replace")
+
+    def write_limits(self, text: str) -> tuple[int, int, str] | None:
+        """Write jointlimits.ini (<KFO>/<KFW>/<KFC>); the robot loads it at once. Returns its status."""
+        bot = self._need()
+        bot.write_file("jointlimits.ini", text.encode("utf-8"))
+        self._table_t = 0.0
+        self._wake.set()
+        return bot.joint_limits()
+
+    # -- takes, sequences and logs on the board (CanBench 0.7.0) --------------------- #
+    def board_takes(self):
+        """<KJR>: the board's recorder, player and logger (models.BoardTakes); None without them."""
+        return self._need().board_takes()
+
+    def card_files(self) -> list[tuple[str, int]]:
+        """<KFL>: (name, bytes) of the files on the card ConfigApp may read. Refused (ProtocolError)
+        while a joint has torque on."""
+        return self._need().card_files()
+
+    def read_card(self, name: str) -> bytes | None:
+        """One file from the card (<KFR>); None if it isn't there."""
+        return self._need().read_file(name)
+
+    def write_card(self, name: str, data: bytes) -> None:
+        """Upload a file (<KFO>/<KFW>/<KFC>): sequences.ini, jointlimits.ini or a REC/REC_NNN.csv.
+        Refused (ProtocolError) while a joint has torque on."""
+        self._need().write_file(name, data)
+
     def _need(self) -> RobotClient:
         with self._lock:
             bot = self._bot
@@ -298,12 +345,18 @@ class JointLink:
             age = time.time() - self._frame_t if self._frame_t else None
             connected = self._bot is not None and self._bot.is_open
             modes = self._modes
+            bot = self._bot
+        prof = profiles.active
+        vel_keys = getattr(prof, "JOINT_SPEED_KEYS", {})
+        acc_keys = getattr(prof, "JOINT_ACC_KEYS", {})
         joints = []
         for r in rows:
-            j = {"n": r.n, "label": r.label, "state": r.state, "stateName": STATES.get(r.state, "?"),
+            j = {"n": r.n, "label": r.label, "name": r.name, "state": r.state, "stateName": STATES.get(r.state, "?"),
                  "pos": r.pos, "sp": r.goal, "goal": r.goal, "min": r.vmin, "max": r.vmax, "home": r.home,
                  "note": r.note,
-                 "torque": None, "temp": None}
+                 "torque": None, "temp": None,
+                 # the robot's own limiter, as last read (deg/s, deg/s^2; maxAcc 0 = none; None = unknown)
+                 "maxVel": _setting(bot, vel_keys.get(r.n)), "maxAcc": _setting(bot, acc_keys.get(r.n))}
             if fr is not None and age is not None and age < 1.0:
                 raw = fr.raw
                 if f"p{r.n}" in raw:

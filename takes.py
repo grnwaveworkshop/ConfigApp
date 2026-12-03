@@ -134,9 +134,15 @@ def write_take(take: Take, path: Path) -> Path:
 def read_take(path: Path) -> Take:
     """A joint take: '# key=value' lines, 'ms,jN,...', rows in tenths of a degree."""
     path = Path(path)
+    return parse_take(path.read_text(encoding="utf-8", errors="replace"), path)
+
+
+def parse_take(text: str, path: Path | None = None) -> Take:
+    """A take's text (read_take; or a file read off the robot's card). path names it in errors."""
+    path = Path(path or "take.csv")
     meta: dict[str, str] = {}
     take: Take | None = None
-    for n, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+    for n, line in enumerate(text.splitlines(), 1):
         line = line.strip()
         if not line:
             continue
@@ -327,7 +333,10 @@ def build_take(times: list[int], rows: list[list[float]], snap: dict, end: str =
                 col[i] = last
     joints = [c + 1 for c in keep]
     by_n = {j["n"]: j for j in snap.get("joints", [])}
-    names = [_word(str(by_n.get(j, {}).get("label", f"J{j}"))) for j in joints]
+    def name_of(j: int) -> str:            # "J2_shoulder" when the robot names it, else its label
+        row = by_n.get(j, {})
+        return _word(f"J{j} {row['name']}" if row.get("name") else str(row.get("label", f"J{j}")))
+    names = [name_of(j) for j in joints]
     lo = [str(int(round(float(by_n.get(j, {}).get("min", 0)) * 10))) for j in joints]
     hi = [str(int(round(float(by_n.get(j, {}).get("max", 0)) * 10))) for j in joints]
     meta = {"rec.names": ",".join(names), "rec.min": ",".join(lo), "rec.max": ",".join(hi),

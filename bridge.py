@@ -5,6 +5,9 @@
     py bridge.py --sim                             # a pretend CanBench (sim_canbench.py), no board
     py bridge.py --sim rx80b                       # a pretend Bob (sim_rx80b.py)
     py bridge.py --list                            # serial ports
+    py bridge.py --port COM6 --read-only           # watch only: no targets, enable, zero or actions
+    py bridge.py --port COM6 --read-only --save-ini bench.ini   # also keep the board's settings
+    py bridge.py --sim canbench --sim-ini bench.ini              # a pretend board with those settings
 
 With the GUI running instead, use `py app.py --bridge`: the bridge then shares the app's
 connection, and the Joints tab and the browser drive the same robot.
@@ -27,6 +30,19 @@ from webbridge import DEFAULT_PORT, WebBridge
 DEFAULT_PAGE = Path(r"D:\OneDrive\Projects\RobotArm\tools\render\configurator.html")
 
 
+def save_ini(bot: RobotClient, link: JointLink, path: Path, where: str) -> int:
+    """The robot's settings as `key = value` (raw, as config.ini has them) plus `sim.jN.pos` (where
+    each joint is now, tenths of a degree): reads only. Returns the number of lines written."""
+    lines = [f"# {profiles.active.NAME} settings read from {where} by ConfigApp {__version__} bridge.py --save-ini",
+             "# key = value as on the SD card; sim.jN.pos = joint angle (0.1 deg) for bridge.py --sim-ini"]
+    lines += [f"{k} = {p.value}" for k, p in sorted(bot.params.items(), key=lambda kv: kv[1].id)]
+    joints = link.snapshot()["joints"]
+    lines += [f"joint.j{j['n']}.name = {j['name']}" for j in joints if j.get("name")]
+    lines += [f"sim.j{j['n']}.pos = {round(float(j['pos']) * 10)}" for j in joints]
+    Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return len(lines) - 2
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Web bridge (browser -> robot joints)")
     src = ap.add_mutually_exclusive_group()
@@ -39,6 +55,13 @@ def main(argv: list[str] | None = None) -> int:
                     "exists, else the built-in test page; /test is always the test page)")
     ap.add_argument("--allow-origin", action="append", default=[],
                     help="also accept API calls from this web origin (e.g. https://claude.ai)")
+    ap.add_argument("--read-only", action="store_true",
+                    help="watch only: /api/state, Disable and E-stop work; targets, enable, zero and actions "
+                         "are refused")
+    ap.add_argument("--sim-ini", type=Path, help="with --sim canbench: take this CanBench config.ini's settings "
+                    "(e.g. one written by --save-ini from the real board)")
+    ap.add_argument("--save-ini", type=Path, help="write the robot's settings and joint angles to this file "
+                    "(key = value, for --sim-ini), then carry on")
     a = ap.parse_args(argv)
 
     if a.list:
@@ -54,6 +77,8 @@ def main(argv: list[str] | None = None) -> int:
     elif a.sim:
         from sim_canbench import SimCanBench
         transport = SimCanBench()
+        if a.sim_ini:
+            print(f"{a.sim_ini}: {transport.load_ini(a.sim_ini)} settings")
     else:
         transport = SerialTransport(a.port)
     bot = RobotClient(transport)
@@ -69,10 +94,15 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     auto = getattr(profiles.active, "AUTO_STREAM", (20, 0xFF))
     bot.stream(*auto)
+    if a.save_ini:
+        print(f"{a.save_ini}: {save_ini(bot, link, a.save_ini, transport.describe())} lines")
 
     page = a.page or (DEFAULT_PAGE if DEFAULT_PAGE.exists() else None)
-    bridge = WebBridge(link, port=a.http, page=page, allow_origins=a.allow_origin, version=__version__)
+    bridge = WebBridge(link, port=a.http, page=page, allow_origins=a.allow_origin, version=__version__,
+                       read_only=a.read_only)
     bridge.start()
+    if a.read_only:
+        print("Read-only: targets, enable, zero and actions are refused; Disable and E-stop work.")
     print(f"{profiles.active.NAME} fw {fw // 10000}.{(fw // 100) % 100}.{fw % 100} on {transport.describe()}, "
           f"{link.snapshot()['count']} joints")
     print(f"Open {bridge.url}  (page: {page or 'built-in test page'}; test page: {bridge.url}test)")

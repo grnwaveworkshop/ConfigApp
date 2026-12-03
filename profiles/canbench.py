@@ -29,7 +29,7 @@ TELEMETRY_GROUPS: list[tuple[str, int, list[str]]] = [
 ]
 TELEMETRY_MASK_IMPLEMENTED = 0xFF
 
-MODE_NAMES: dict[int, str] = {0: "IDLE", 1: "ENABLED", 2: "LIVE", 3: "FAULT", 4: "SWEEP"}
+MODE_NAMES: dict[int, str] = {0: "IDLE", 1: "ENABLED", 2: "LIVE", 3: "FAULT", 4: "SWEEP", 5: "PARK"}
 
 # Joint states (Joints::State), for the Joints tab
 JOINT_STATES: dict[int, tuple[str, tuple[int, int, int]]] = {
@@ -47,6 +47,8 @@ DASHBOARD = {
         1: ("ENABLED - holding", (120, 220, 120)),
         2: ("LIVE - following the host", (120, 200, 255)),
         3: ("FAULT - clear it to re-enable", (240, 90, 90)),
+        4: ("SWEEP - the sweep test", (120, 200, 255)),
+        5: ("PARK - going home, then a soft release", (230, 200, 110)),
     },
     "panels": [
         ("Joint angle (deg)", [(f"p{j}", f"J{j}", "{:8.1f}") for j in _J]),
@@ -66,21 +68,29 @@ DASHBOARD = {
     ],
 }
 
-DASHBOARD_CONTROLS: list[str] = ["enable", "disable", "estop", "clear", "home", "scan"]
+DASHBOARD_CONTROLS: list[str] = ["enable", "disable", "estop", "clear", "home", "park", "scan"]
 
 # Start streaming on connect (app 0.16.0): the Joints tab needs live positions.
 AUTO_STREAM = (20, 0xFF)
 
 # Joints tab (joints_page.py): what CanBench's joints have
 JOINT_SPEED_KEYS: dict[int, str] = {j: f"joint.j{j}.maxVel" for j in _J}
+JOINT_ACC_KEYS: dict[int, str] = {j: f"joint.j{j}.maxAcc" for j in _J}    # 0 = no limit
 JOINT_ID_KEYS: dict[int, str] = {j: f"joint.j{j}.canId" for j in _J}    # + Set (setid:, RobStride)
 JOINT_TORQUE = True             # t1..t6 / c1..c6: the N.m / C column
 JOINT_ZERO = True               # <KJZ>: the Zero column
 JOINT_POLL_KEY = "loop.pollHz"   # takes.py raises it while recording: reads of joints with torque off
 JOINT_BUTTONS: list[tuple[str, str, str]] = [
+    ("Park", "park", "Enabled joints go home at park.speed, settle, let go softly (stiffness fades, damping held), "
+                     "then torque off. Set home to a resting pose first"),
+    ("Set home here", "sethome", "Each joint's angle now becomes its home (works with torque off: put the arm "
+                                 "in its resting pose by hand). Save to SD keeps it"),
     ("Scan buses", "scan", "List the motors answering on XTC1 and XTC2 (only while every joint is off)"),
 ]
+JOINT_NAMES = True              # <KJN>: names (joint.jN.name, set on the Config tab, page 'joint')
+JOINT_LIMITS = True             # the Limits tab: coupled limits, jointlimits.ini (<KJL>, <KF...>; 0.6.0+)
 JOINT_HELP = ("Sliders move enabled joints only (the robot clamps to the endpoints and limits speed). "
-              "Speed = the joint's speed limit (joint.jN.maxVel); acceleration, endpoints, gains and ids are "
-              "on the Config tab, page 'joint'. Zero = this angle becomes 0 deg. Save to SD keeps both. "
+              "Speed = the joint's speed limit (joint.jN.maxVel); acceleration, endpoints, gains, ids and names "
+              "are on the Config tab, page 'joint'. Zero = this angle becomes 0 deg. Save to SD keeps both. "
+              "Disable lets go softly (park.releaseMs); E-STOP drops at once. "
               "After a fault every joint's torque is off: Clear faults, then tick Torque again.")

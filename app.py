@@ -51,6 +51,7 @@ import dearpygui.dearpygui as dpg                                        # noqa:
 
 import events_page                                                      # noqa: E402
 import joints_page                                                      # noqa: E402
+import limits_page                                                      # noqa: E402
 import pages as pages_mod                                                # noqa: E402
 import profiles                                                          # noqa: E402
 import terminal_page                                                     # noqa: E402
@@ -1361,6 +1362,10 @@ def build_layout() -> None:
             with dpg.tab(label="Joints", tag="tab_joints", show=False):
                 joints_page.build()
 
+            # Coupled joint limits (CanBench 0.6.0+, profile JOINT_LIMITS): learn, map, send
+            with dpg.tab(label="Limits", tag="tab_limits", show=False):
+                limits_page.build()
+
             if TERMINAL:
                 with dpg.tab(label="Terminal"):
                     terminal_page.build()
@@ -1401,6 +1406,7 @@ def main(argv: list[str] | None = None) -> int:
                      set_status=set_status, param_keys=lambda: [p.key for p in state.params],
                      on_saved=job_refresh_actions)   # rules name the sequences the Actions tab lists
     joints_page.init(LINK, bridge_text=_bridge_text)
+    limits_page.init(LINK, recorder=lambda: joints_page.S.recorder)   # one take recorder for both tabs
     if args.bridge:
         from bridge import DEFAULT_PAGE
         from webbridge import WebBridge
@@ -1516,6 +1522,10 @@ def main(argv: list[str] | None = None) -> int:
         events_page.update()
         dpg.configure_item("tab_joints", show=connected and LINK.attached)
         joints_page.update()
+        limits_on = connected and LINK.attached and getattr(profiles.active, "JOINT_LIMITS", False)
+        dpg.configure_item("tab_limits", show=limits_on)
+        if limits_on:
+            limits_page.update()
         if TERMINAL:
             terminal_page.update()
         flush_dirty()

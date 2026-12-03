@@ -22,6 +22,9 @@ each joint's note (why it is off or faulted), joints with the same note on one l
 - Takes (takes.py): Record keeps every joint's angle until Stop (torque off: move the arm by
   hand), saved as takes/<robot>/REC_NNN.csv in Orchestron's take format. Play moves the joints with
   torque on to the take's first pose, then plays it; Speed plays it slower.
+- On the board (board_panel.py, CanBench 0.7.0+): the board's own recorder, player and logger,
+  its card's takes and logs, and takes made into sequences (smoothed, simplified, joined) that
+  the board's Sequencer plays.
 """
 from __future__ import annotations
 
@@ -31,6 +34,7 @@ from collections.abc import Callable
 
 import dearpygui.dearpygui as dpg
 
+import board_panel
 import profiles
 import takes
 from joint_link import JointLink
@@ -75,6 +79,7 @@ def init(link: JointLink, bridge_text: Callable[[], str] | None = None) -> None:
     S.link = link
     S.recorder = takes.TakeRecorder(link)
     S.player = takes.TakePlayer(link)
+    board_panel.init(link, _mark_takes_dirty)
     if bridge_text:
         S.bridge_text = bridge_text
 
@@ -132,7 +137,7 @@ def build() -> None:
             dpg.add_theme_color(dpg.mvThemeCol_ButtonActive, (230, 60, 60))
     dpg.bind_item_theme("jt_estop", stop_theme)
     with dpg.group(horizontal=True):
-        dpg.add_text("Takes:", color=(160, 160, 160))
+        dpg.add_text("PC takes:", color=(160, 160, 160))
         dpg.add_button(label="Record", tag="jt_rec", callback=lambda: _bg(_record_start))
         with dpg.tooltip(dpg.last_item()):
             dpg.add_text("Keeps every joint's angle until Stop. With torque off, move the arm by hand\n"
@@ -152,6 +157,7 @@ def build() -> None:
         dpg.add_button(label="Stop playing", callback=lambda: S.player and S.player.stop())
         dpg.add_button(label="Folder", callback=lambda: takes.open_folder(takes.takes_dir()))
     dpg.add_text("", tag="jt_take_status", color=(150, 200, 255), wrap=1000)
+    board_panel.build()
     dpg.add_text("", tag="jt_bridge", color=(150, 150, 150))
     dpg.add_text("", tag="jt_msg", color=(230, 200, 120), wrap=1000)
     dpg.add_text("", tag="jt_notes", color=(240, 110, 100), wrap=1000)   # why joints are off or faulted
@@ -194,7 +200,12 @@ def _build_rows(joints: list[dict]) -> None:
         for j in joints:
             n = j["n"]
             with dpg.table_row():
-                dpg.add_text(j["label"])
+                if j.get("name"):               # named (CanBench joint.jN.name): the name, then the label
+                    with dpg.group():
+                        dpg.add_text(j["name"])
+                        dpg.add_text(j["label"], color=(150, 150, 150))
+                else:
+                    dpg.add_text(j["label"])
                 dpg.add_text(j["stateName"], tag=f"jt_state_{n}")
                 dpg.add_checkbox(tag=f"jt_on_{n}", callback=_on_torque, user_data=n)
                 dpg.add_checkbox(tag=f"jt_sw_{n}", default_value=n in S.sweep_pick,
@@ -431,6 +442,7 @@ def update() -> None:
     snap = S.link.snapshot()
     dpg.set_value("jt_bridge", S.bridge_text())
     _update_takes(snap)
+    board_panel.update(snap["connected"])
     if not snap["connected"] or not snap["joints"]:
         if S.shape:
             dpg.delete_item("jt_rows", children_only=True)
@@ -438,7 +450,8 @@ def update() -> None:
         dpg.set_value("jt_mode", "not connected")
         return
     joints = snap["joints"]
-    shape = profiles.active.NAME + "|" + "|".join(f"{j['n']}{j['label']}{j['min']}{j['max']}" for j in joints)
+    shape = profiles.active.NAME + "|" + "|".join(f"{j['n']}{j['label']}{j.get('name', '')}{j['min']}{j['max']}"
+                                                  for j in joints)
     if shape != S.shape:
         _build_rows(joints)
         S.shape = shape

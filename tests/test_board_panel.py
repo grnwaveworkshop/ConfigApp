@@ -1,0 +1,151 @@
+"""The Joints tab's "On the board" panel against the simulated CanBench, without a window: a take
+recorded on the board is listed, downloaded, processed into a sequence, uploaded and played.
+Run: py -m unittest discover tests"""
+from __future__ import annotations
+
+import math
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import dearpygui.dearpygui as dpg  # noqa: E402
+
+import board_panel as bp  # noqa: E402
+import profiles  # noqa: E402
+import takes  # noqa: E402
+from client import RobotClient  # noqa: E402
+from joint_link import JointLink  # noqa: E402
+from sim_canbench import SimCanBench  # noqa: E402
+
+
+def wait_for(cond, timeout=4.0) -> bool:
+    end = time.time() + timeout
+    while time.time() < end:
+        bp.update(True)
+        if cond():
+            return True
+        time.sleep(0.02)
+    return cond()
+
+
+class BoardPanelTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.old_dir = takes.TAKES_DIR
+        takes.TAKES_DIR = Path(self.tmp.name) / "takes"
+        self.sim = SimCanBench()
+        self.bot = RobotClient(self.sim)
+        self.bot.open()
+        self.bot.refresh_params()
+        self.link = JointLink()
+        self.bot.set_telemetry_handler(self.link.on_telemetry)
+        self.assertTrue(self.link.attach(self.bot))
+        dpg.create_context()
+        with dpg.window(tag="w"):
+            dpg.add_combo([], tag="jt_take")              # the Takes row's pick (joints_page)
+            bp.build()
+        self.refreshed = 0
+        bp.S.ok, bp.S.st, bp.S.busy, bp.S.mix, bp.S.seqs, bp.S.card = None, None, "", [], [], {}
+        bp.init(self.link, self._refreshed)
+
+    def tearDown(self) -> None:
+        wait_for(lambda: not bp.S.busy)
+        dpg.destroy_context()
+        self.link.close()
+        self.bot.close()
+        takes.TAKES_DIR = self.old_dir
+        self.tmp.cleanup()
+        profiles.active = profiles.base
+
+    def _refreshed(self) -> None:
+        self.refreshed += 1
+
+    def done(self) -> str:
+        self.assertTrue(wait_for(lambda: not bp.S.busy), "a job didn't finish")
+        bp.update(True)
+        return dpg.get_value("bp_msg")
+
+    def test_shown_only_for_a_board_with_takes(self) -> None:
+        self.assertTrue(wait_for(lambda: bp.S.ok))
+        self.assertTrue(dpg.is_item_shown("bp_group"))
+        self.assertIn("rec idle", dpg.get_value("bp_status"))
+        bp.update(False)
+        self.assertFalse(dpg.is_item_shown("bp_group"))
+
+    def test_record_download_process_upload_play(self) -> None:
+        self.assertTrue(wait_for(lambda: bp.S.ok))
+        bp._action("rec:toggle")
+        self.done()
+        self.assertTrue(wait_for(lambda: dpg.get_item_label("bp_rec") == "Stop recording"))
+        for i in range(60):                                # a nod and back on J3, a rise on J2
+            self.sim.hand_move(3, 25 * math.sin(math.pi * i / 59))
+            self.sim.hand_move(2, 0.3 * i)
+            time.sleep(0.012)
+        bp._action("rec:toggle")
+        self.done()
+        self.assertTrue(wait_for(lambda: bp.S.st.rec_file == "REC/REC_001.csv"))
+
+        self.link.enable()                                 # listing refused with torque on
+        self.assertTrue(wait_for(lambda: self.link.enabled_mask))
+        bp._on_list()
+        self.assertIn("Torque off first", self.done())
+        self.link.disable()
+        self.assertTrue(wait_for(lambda: not self.link.enabled_mask))
+        bp._on_list()
+        self.assertIn("Card: 1 takes, 0 logs", self.done())
+        self.assertTrue(dpg.get_value("bp_card").startswith("REC/REC_001.csv"))
+
+        bp._on_download()
+        self.assertIn("board_REC_001.csv", self.done())
+        local = takes.takes_dir() / "board_REC_001.csv"
+        self.assertTrue(local.is_file())
+        self.assertEqual(self.refreshed, 1)
+        bp._on_download()                                  # the same file again: no _2 copy
+        self.done()
+        self.assertFalse((takes.takes_dir() / "board_REC_001_2.csv").exists())
+
+        dpg.set_value("jt_take", local.name)
+        bp._on_add()
+        bp._on_add()                                       # joined twice
+        self.assertEqual(dpg.get_value("bp_mix"), "board_REC_001.csv + board_REC_001.csv")
+        dpg.set_value("bp_name", "nod")
+        bp._on_process()
+        msg = self.done()
+        self.assertIn("nod:", msg)
+        self.assertIn("Saved [sequence.nod]", msg)
+        ini = (takes.takes_dir() / "sequences.ini").read_text()
+        self.assertIn("[sequence.nod]", ini)
+        self.assertTrue((takes.takes_dir() / "nod.json").is_file())
+
+        bp._import_json(str(takes.takes_dir() / "nod.json"))   # Motion Studio's file back
+        self.assertIn("Imported nod.json: [sequence.nod]", self.done())
+        self.assertEqual(ini.count("[sequence."), 1)
+
+        bp._on_upload()
+        self.assertIn("Uploaded sequences.ini (1 sequences", self.done())
+        self.assertIn("[sequence.nod]", self.bot.read_file("sequences.ini").decode())
+
+        self.link.enable()
+        self.assertTrue(wait_for(lambda: self.link.enabled_mask))
+        bp._on_upload()                                    # torque on: not sent
+        self.assertIn("Torque off first", self.done())
+        self.assertEqual(dpg.get_value("bp_seq"), "nod")
+        bp._on_play_seq()
+        self.done()
+        self.assertTrue(wait_for(lambda: bp.S.st and bp.S.st.play_name == "nod" and bp.S.st.play_state))
+        self.assertTrue(wait_for(lambda: bp.S.st.play_state == 0, timeout=8.0))
+        self.assertIn("Play nod: done", self.sim.console)
+
+    def test_play_on_board_needs_a_take(self) -> None:
+        bp._on_play_card()
+        self.assertIn("Pick a take", self.done())
+        bp._on_process()
+        self.assertIn("Pick a take", self.done())
+
+
+if __name__ == "__main__":
+    unittest.main()
