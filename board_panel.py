@@ -173,7 +173,7 @@ def build() -> None:
                                 min_value=0.05, max_value=10.0, min_clamped=True, max_clamped=True)
             with dpg.tooltip(dpg.last_item()):
                 dpg.add_text("How far the sequence's curve may stray from the take. Larger = fewer keys.\n"
-                             "The Sequencer takes 256 steps; keys closer than 0.1 s are not used.")
+                             "The Sequencer takes 4096 steps; keys closer than 0.1 s are not used.")
             dpg.add_text("Curve")
             dpg.add_combo(list(tp.CURVES), tag="bp_curve", default_value="pchip", width=80)
             with dpg.tooltip(dpg.last_item()):
@@ -338,8 +338,13 @@ def _on_upload(*_a) -> None:
         _note("No sequences yet: Process a take or Import JSON first")
         return
 
+    data = text.encode("utf-8")
+    if len(data) > tp.MAX_INI_BYTES:
+        _note(f"sequences.ini is {len(data) / 1024:.0f} KB; the board takes {tp.MAX_INI_BYTES // 1024} KB. "
+              f"Remove sequences from {_local_ini()} or raise their tolerance")
+        return
+
     def run() -> str:
-        data = text.encode("utf-8")
         S.link.write_card("sequences.ini", data)
         n = len(_SEQ_HEAD.findall(text))
         return f"Uploaded sequences.ini ({n} sequences, {len(data) / 1024:.1f} KB). Torque on, then Play sequence."

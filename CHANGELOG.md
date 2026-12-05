@@ -10,6 +10,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.1] - 2026-12-05
+
+The bigger limits of CanBench 0.7.1 and droid-libs Sequencer 1.2.0.
+
+### Changed
+- **takeproc:** a sequence may have 4096 steps (`MAX_STEPS`, was 256); joined takes share them by
+  length as before. `MAX_INI_BYTES` (131072) is CanBench's largest `sequences.ini`. The editors'
+  200 poses and 0.1 s shortest move are unchanged, so a Process for Motion Studio still stops
+  there.
+- **On the board panel:** Upload sequences.ini refuses a file over 128 KB with its size and what
+  to do, instead of the board's bare refusal. The Tolerance tooltip says 4096 steps.
+- **Simulated CanBench 0.7.1:** uploads up to 128 KB (was 32 KB) and refuses to play from a
+  `sequences.ini` over 128 KB, as the board does.
+- Tests: a 299-move sequence now writes and one over 4096 steps doesn't; a 98 KB upload is taken
+  and one over 128 KB refused; the panel refuses an oversized upload (192 pass).
+
 ## [0.24.0] - 2026-12-03
 
 CanBench 0.7.0's takes, sequences and logs on the board, and the PC side that turns takes into

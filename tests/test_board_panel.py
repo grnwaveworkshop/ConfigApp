@@ -16,6 +16,7 @@ import dearpygui.dearpygui as dpg  # noqa: E402
 
 import board_panel as bp  # noqa: E402
 import profiles  # noqa: E402
+import takeproc as tp  # noqa: E402
 import takes  # noqa: E402
 from client import RobotClient  # noqa: E402
 from joint_link import JointLink  # noqa: E402
@@ -128,6 +129,13 @@ class BoardPanelTest(unittest.TestCase):
         bp._on_upload()
         self.assertIn("Uploaded sequences.ini (1 sequences", self.done())
         self.assertIn("[sequence.nod]", self.bot.read_file("sequences.ini").decode())
+
+        local = takes.takes_dir() / "sequences.ini"                # over the board's 128 KB: not sent
+        kept = local.read_text()
+        local.write_text(kept + "; padding\n" * (tp.MAX_INI_BYTES // 10 + 1))
+        bp._on_upload()
+        self.assertIn("the board takes 128 KB", bp.S.msg)
+        local.write_text(kept)
 
         self.link.enable()
         self.assertTrue(wait_for(lambda: self.link.enabled_mask))

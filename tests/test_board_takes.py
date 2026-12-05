@@ -87,6 +87,11 @@ class BoardTakesTest(unittest.TestCase):
         self.assertFalse(ok)
         self.torque_off()
         self.bot.write_file("REC/REC_007.csv", b"ms,j1\n0,0\n100,10\n")
+        big = b"[sequence.big]\n" + b"; padding\n" * 10000            # ~98 KB: over the old 32 KB, fine now
+        self.bot.write_file("sequences.ini", big)
+        self.assertIn(("sequences.ini", len(big)), self.bot.card_files())
+        with self.assertRaises(ProtocolError):                     # over 128 KB
+            self.bot.write_file("sequences.ini", b"x" * (tp.MAX_INI_BYTES + 1))
         self.assertIn(("REC/REC_007.csv", 17), self.bot.card_files())
         with self.assertRaises(ProtocolError):           # logs are read only, other names refused
             self.bot.write_file("LOG/LOG_001.csv", b"x")

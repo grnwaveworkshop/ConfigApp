@@ -20,8 +20,8 @@ move needs. In sequences.ini each joint gets a step for each move it makes: `sN 
 target duration`, the target reached at start + duration; a joint that doesn't move between two
 of its keys gets no step (the board holds it). The first steps (`s = 0 jN angle 0`) are the start
 pose: the board eases there at play.leadSpeed before the sequence starts. The editors' poses are
-every joint at the union of the key times. Sequencer 1.1 takes up to 256 steps a sequence;
-Motion Studio up to 200 poses, each move at least 0.1 s.
+every joint at the union of the key times. Sequencer 1.2 takes up to 4096 steps a sequence and
+CanBench a sequences.ini of up to 128 KB; Motion Studio up to 200 poses, each move at least 0.1 s.
 
 Command line:
     py takeproc.py takes/CanBench/REC_005.csv --smooth 4 --tol 0.5 --name wave --ini sequences.ini --json wave.json
@@ -40,7 +40,8 @@ from takes import Take, TakeError, read_take
 from version import __version__
 
 CURVES = ("linear", "ease", "catmull", "pchip", "natural")
-MAX_STEPS = 256              # droid-libs Sequencer: steps a sequence
+MAX_STEPS = 4096             # droid-libs Sequencer 1.2: steps a sequence (was 256)
+MAX_INI_BYTES = 131072       # CanBench 0.7.1: the largest sequences.ini it reads or takes (was 32 KB)
 MAX_STEP_MS = 65535          # a step's duration is 16 bits
 MAX_POSES = 200              # Motion Studio and the lamp configurator load up to 200 poses
 MIN_MOVE_MS = 100            # their shortest move (0.1 s)
@@ -628,7 +629,7 @@ def _num(v: float) -> str:
 
 
 def sequence_ini(m: Motion) -> str:
-    """The [sequence.NAME] section for sequences.ini (droid-libs Sequencer 1.1, CanBench 0.7.0)."""
+    """The [sequence.NAME] section for sequences.ini (droid-libs Sequencer 1.2, CanBench 0.7.1)."""
     steps = sequence_steps(m)
     if len(steps) > MAX_STEPS:
         raise ValueError(f"{m.name}: {len(steps)} steps, over the Sequencer's {MAX_STEPS}: raise the tolerance, "
@@ -845,7 +846,7 @@ def prepare(path: Path, cutoff_hz: float = 4.0, cut_still: bool = True) -> Take:
 def process(paths: list[Path], cutoff_hz: float = 4.0, tol: float = 0.5, curve: str = "pchip",
             cut_still: bool = True, gap_ms: int = 1000, name: str = "") -> Motion:
     """Take files -> smoothed -> still ends cut -> simplified -> joined in order. Joined, each
-    take gets a share of the Sequencer's 256 steps by its length."""
+    take gets a share of the Sequencer's steps (MAX_STEPS) by its length."""
     takes = [prepare(p, cutoff_hz, cut_still) for p in paths]
     total = sum(t.times[-1] for t in takes) or 1
     parts = []

@@ -181,7 +181,9 @@ s7 = 0 j3 45 1000    ; no start pose: starts there
         self.assertIn("3 steps left out", m.source[0])
 
     def test_too_many_steps(self):
-        keys = {1: [(i * 100, float(i % 2)) for i in range(300)]}
+        keys = {1: [(i * 100, float(i % 2)) for i in range(300)]}     # 299 moves: over 256, fine since 0.24.1
+        self.assertIn("[sequence.long]", tp.sequence_ini(tp.Motion([1], keys, name="long")))
+        keys = {1: [(i * 100, float(i % 2)) for i in range(tp.MAX_STEPS + 2)]}
         with self.assertRaises(ValueError):
             tp.sequence_ini(tp.Motion([1], keys, name="long"))
 

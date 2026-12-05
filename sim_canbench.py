@@ -25,7 +25,7 @@ import takeproc
 import takes
 from transport import Transport
 
-FW_INT = 700            # 0.7.0: takes recorded, played and logged on the board, sequences (seq:NAME)
+FW_INT = 701            # 0.7.1: sequences.ini and uploads up to 128 KB, 4096 steps a sequence (Sequencer 1.2)
 JOINTS = 6
 NAME_MAX = 15
 PARK_STALL_S = 1.0      # as Joints.cpp kParkStallMs
@@ -595,7 +595,7 @@ class SimCanBench(Transport):
                 return 4
             if not _WRITE_NAMES.fullmatch(name):
                 return 3
-            if not rest.isdigit() or int(rest) > 32768:
+            if not rest.isdigit() or int(rest) > takeproc.MAX_INI_BYTES:
                 return 5
             self._upload = (self._canon(name), int(rest), bytearray())
             self._reply(f"KFO,{rest}")
@@ -1016,6 +1016,8 @@ class SimCanBench(Transport):
         text = self.files.get("sequences.ini")
         if text is None:
             return False, "no sequences.ini on the card"
+        if len(text) + 1 > takeproc.MAX_INI_BYTES:            # Playback.cpp kMaxSequenceFile
+            return False, "sequences.ini is over 128 KB"
         src = text.decode("utf-8", "replace")
         for t, n in enumerate(self.names):        # named joints, as the board's resolver takes them
             if n:
