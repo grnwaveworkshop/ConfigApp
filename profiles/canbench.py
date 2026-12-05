@@ -78,7 +78,7 @@ JOINT_SPEED_KEYS: dict[int, str] = {j: f"joint.j{j}.maxVel" for j in _J}
 JOINT_ACC_KEYS: dict[int, str] = {j: f"joint.j{j}.maxAcc" for j in _J}    # 0 = no limit
 JOINT_ID_KEYS: dict[int, str] = {j: f"joint.j{j}.canId" for j in _J}    # + Set (setid:, RobStride)
 JOINT_TORQUE = True             # t1..t6 / c1..c6: the N.m / C column
-JOINT_ZERO = True               # <KJZ>: the Zero column
+JOINT_ZERO = True               # <KJZ>: the Set zero column
 JOINT_POLL_KEY = "loop.pollHz"   # takes.py raises it while recording: reads of joints with torque off
 JOINT_BUTTONS: list[tuple[str, str, str]] = [
     ("Park", "park", "Enabled joints go home at park.speed, settle, let go softly (stiffness fades, damping held), "
@@ -91,6 +91,8 @@ JOINT_NAMES = True              # <KJN>: names (joint.jN.name, set on the Config
 JOINT_LIMITS = True             # the Limits tab: coupled limits, jointlimits.ini (<KJL>, <KF...>; 0.6.0+)
 JOINT_HELP = ("Sliders move enabled joints only (the robot clamps to the endpoints and limits speed). "
               "Speed = the joint's speed limit (joint.jN.maxVel); acceleration, endpoints, gains, ids and names "
-              "are on the Config tab, page 'joint'. Zero = this angle becomes 0 deg. Save to SD keeps both. "
+              "are on the Config tab, page 'joint'. Set zero = this angle becomes 0 deg (nothing moves). "
+              "Save to SD keeps both. Go to Home / 0 = an enabled joint moves to its home or to 0 deg at its "
+              "speed limit. "
               "Disable lets go softly (park.releaseMs); E-STOP drops at once. "
               "After a fault every joint's torque is off: Clear faults, then tick Torque again.")

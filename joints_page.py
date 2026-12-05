@@ -6,18 +6,21 @@ the JointLink the app owns, which the web bridge (webbridge.py) shares - so the 
 the configurator in a browser drive the same robot, and both show the same state.
 
 The robot's profile says what its joints have (profiles/base.py JOINT_*): which setting each Speed
-slider sets, whether there is a CAN id column (CanBench), a torque / temperature column, a Zero
+slider sets, whether there is a CAN id column (CanBench), a torque / temperature column, a Set zero
 button, and any extra buttons (CanBench: Scan buses; RX-80B: Calibrate).
 
 Rows: label | state | Torque | Sweep | target slider (the joint's endpoints) | speed slider |
-[CAN id + Set] | measured angle | [torque and temperature] | [Zero]. Above the table, in red:
-each joint's note (why it is off or faulted), joints with the same note on one line.
+[CAN id + Set] | measured angle | [torque and temperature] | Go to Home / 0 | [Set zero]. Above the
+table, in red: each joint's note (why it is off or faulted), joints with the same note on one line.
 - The speed slider sets the joint's speed setting (RAM, sent once the slider rests for 0.3 s);
-  Save to SD keeps it, like Zero.
+  Save to SD keeps it, like Set zero.
+- Go to Home / 0 sends one enabled joint to its home or to 0 deg (inside its endpoints): a target
+  like the slider's, so the robot's speed and acceleration limits shape the move. Set zero makes
+  the angle now 0 deg and doesn't move anything.
 - A slider sends targets only to an enabled joint (the robot ignores the rest), at most 25 a
   second (JointLink coalesces). While a joint is off its slider follows the real joint, so
   switching torque on never starts with a jump (the robot also starts from where it is).
-- Torque on / off, the buttons and Zero run on a short-lived thread: a robot that doesn't answer
+- Torque on / off, the buttons and Set zero run on a short-lived thread: a robot that doesn't answer
   must not freeze the window.
 - Takes (takes.py): Record keeps every joint's angle until Stop (torque off: move the arm by
   hand), saved as takes/<robot>/REC_NNN.csv in Orchestron's take format. Play moves the joints with
@@ -191,8 +194,9 @@ def _build_rows(joints: list[dict]) -> None:
     cols.append(("Now", 70))
     if has_torque:
         cols.append(("N.m / C", 100))
+    cols.append(("Go to", 95))
     if has_zero:
-        cols.append(("", 60))
+        cols.append(("", 75))
     with dpg.table(parent="jt_rows", header_row=True, policy=dpg.mvTable_SizingFixedFit,
                    row_background=True, borders_innerH=True):
         for label, w in cols:
@@ -241,10 +245,23 @@ def _build_rows(joints: list[dict]) -> None:
                 dpg.add_text("-", tag=f"jt_pos_{n}")
                 if has_torque:
                     dpg.add_text("-", tag=f"jt_tq_{n}")
+                with dpg.group(horizontal=True):
+                    dpg.add_button(label="Home", tag=f"jt_gohome_{n}", user_data=n,
+                                   callback=lambda s, a, u: _go_to(u, "home"))
+                    with dpg.tooltip(dpg.last_item()):
+                        dpg.add_text(_home_tip(j), tag=f"jt_gohome_tip_{n}")
+                    dpg.add_button(label="0", tag=f"jt_gozero_{n}", user_data=n, width=26,
+                                   callback=lambda s, a, u: _go_to(u, "zero"))
+                    with dpg.tooltip(dpg.last_item()):
+                        dpg.add_text("Move this joint to 0 deg (inside its endpoints) at its own speed and\n"
+                                     "acceleration limits. Torque on first.")
                 if has_zero:
-                    dpg.add_button(label="Zero", tag=f"jt_zero_{n}", user_data=n,
+                    dpg.add_button(label="Set zero", tag=f"jt_zero_{n}", user_data=n,
                                    callback=lambda s, a, u: _bg(lambda: f"J{u} zero = {S.link.zero(u):.1f} deg "
                                                                         "(motor); Save to SD to keep it"))
+                    with dpg.tooltip(dpg.last_item()):
+                        dpg.add_text("This joint's angle now becomes 0 deg (it doesn't move).\n"
+                                     "Save to SD to keep it.")
 
 
 def _on_torque(sender, app_data, user_data) -> None:
@@ -306,13 +323,58 @@ def _on_set_id(sender, app_data, user_data) -> None:
     _bg(run)
 
 
-def _on_slider(sender, app_data, user_data) -> None:
-    n = int(user_data)
+def _send_target(n: int, target: float) -> float:
+    """One joint's target, kept inside the endpoints its slider was built with; the others are left
+    alone. Returns the target sent."""
     snap_count = S.link.snapshot()["count"] if S.link else 0
     deg: list[float | None] = [None] * max(snap_count, n)
     lo, hi = S.limits.get(n, (-1e9, 1e9))
-    deg[n - 1] = min(hi, max(lo, float(app_data)))     # Ctrl+click can type any number: keep it inside
+    deg[n - 1] = min(hi, max(lo, float(target)))
     S.link.set_targets(deg)
+    return deg[n - 1]
+
+
+def _on_slider(sender, app_data, user_data) -> None:
+    _send_target(int(user_data), float(app_data))       # Ctrl+click can type any number: kept inside
+
+
+def _home_tip(j: dict) -> str:
+    return (f"Move this joint to its home, {float(j['home']):.1f} deg (joint.j{j['n']}.home), at its own\n"
+            "speed and acceleration limits. Torque on first.")
+
+
+def go_to_target(j: dict, where: str) -> tuple[float | None, str]:
+    """Where Home / 0 sends joint j (a snapshot row): (target, note). target None = don't move.
+    0 deg or home, kept inside the endpoints (the note says so when it had to be)."""
+    n = j["n"]
+    if not j["enabled"]:
+        return None, f"J{n}: tick Torque first (Home and 0 move only joints with torque on)"
+    want = 0.0 if where == "zero" else j.get("home")
+    if want is None:
+        return None, f"J{n} has no home angle"
+    lo, hi = float(j["min"]), float(j["max"])
+    deg = min(hi, max(lo, float(want)))
+    what = "0" if where == "zero" else "home"
+    note = f"J{n} going to {what}: {deg:.1f} deg"
+    if deg != float(want):
+        note += f" ({what} is {float(want):.1f}, outside its endpoints {lo:.1f}..{hi:.1f})"
+    return deg, note
+
+
+def _go_to(n: int, where: str) -> None:
+    """Home / 0 on one row: that joint's target becomes its home or 0 deg. A target like the
+    slider's, so the robot's own speed and acceleration limits shape the move."""
+    if S.link is None:
+        return
+    j = next((k for k in S.link.snapshot()["joints"] if k["n"] == n), None)
+    if j is None:
+        return
+    deg, note = go_to_target(j, where)
+    if deg is not None:
+        _send_target(n, deg)
+        if dpg.does_item_exist(f"jt_slider_{n}"):
+            dpg.set_value(f"jt_slider_{n}", deg)
+    _note(note)
 
 
 def _record_start() -> str:
@@ -472,6 +534,10 @@ def update() -> None:
         dpg.configure_item(f"jt_on_{n}", enabled=usable or j["enabled"])
         if dpg.does_item_exist(f"jt_zero_{n}"):
             dpg.configure_item(f"jt_zero_{n}", enabled=j["state"] in (2, 3))
+        if dpg.does_item_exist(f"jt_gohome_{n}"):
+            dpg.configure_item(f"jt_gohome_{n}", enabled=bool(j["enabled"]))
+            dpg.configure_item(f"jt_gozero_{n}", enabled=bool(j["enabled"]))
+            dpg.set_value(f"jt_gohome_tip_{n}", _home_tip(j))
         dpg.set_value(f"jt_pos_{n}", f"{j['pos']:7.1f}")
         if dpg.does_item_exist(f"jt_tq_{n}"):
             tq = "-" if j["torque"] is None else f"{j['torque']:+.2f}"

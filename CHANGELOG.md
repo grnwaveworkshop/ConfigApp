@@ -10,6 +10,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-05
+
+### Added
+- **Joints tab, Go to Home / 0:** each row has a Home and a 0 button that send that one joint to
+  its home angle or to 0 deg, at its own speed and acceleration limits (a target like the
+  slider's, so the robot's limiter shapes the move). Only while the joint's torque is on; a home
+  or 0 outside the endpoints goes to the nearest endpoint and the note says so (Max's elbow: home
+  -0.7, minimum 0). The Home tooltip shows the joint's home angle. Works with CanBench 0.5.0 and
+  RX-80B 2.10.0 as they are: no firmware change.
+
+### Changed
+- **Joints tab:** the Zero button is now **Set zero**, with a tooltip: it makes the angle now
+  0 deg and doesn't move the joint (Trevor took Zero for "go to zero"). CanBench's help line says
+  so.
+- Tests: `test_joints_page.py` (where Home / 0 send a joint: torque off, inside, clamped, no home;
+  198 pass).
+
 ## [0.24.1] - 2026-12-05
 
 The bigger limits of CanBench 0.7.1 and droid-libs Sequencer 1.2.0.
