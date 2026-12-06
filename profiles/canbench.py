@@ -95,4 +95,5 @@ JOINT_HELP = ("Sliders move enabled joints only (the robot clamps to the endpoin
               "Save to SD keeps both. Go to Home / 0 = an enabled joint moves to its home or to 0 deg at its "
               "speed limit. "
               "Disable lets go softly (park.releaseMs); E-STOP drops at once. "
-              "After a fault every joint's torque is off: Clear faults, then tick Torque again.")
+              "After a fault that joint's torque is off and the others hold (CanBench 0.7.2+): Clear faults, "
+              "then tick its Torque again.")

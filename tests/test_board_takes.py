@@ -51,6 +51,25 @@ class BoardTakesTest(unittest.TestCase):
         self.assertTrue(wait_for(lambda: self.bot.board_takes().rec_file))
         return self.bot.board_takes().rec_file
 
+    def test_play_leaves_out_joints_with_torque_off(self):
+        # Max 2026-12-05: J5 couldn't be enabled, so the take was refused after loading and only
+        # "loading" ever showed. 0.7.3 plays on the joints that are on and says which it left out.
+        self.record(3, 20.0)
+        ok, msg = self.bot.run_action("play:last")                  # every joint off: refused at once
+        self.assertFalse(ok)
+        self.assertEqual(msg, "no joint has torque on: tick Torque first")
+        self.assertEqual(self.bot.board_takes().play_msg, msg)      # <KJR> carries it too
+        self.bot.joint_enable(0b000111)                              # J1-J3 on, J4-J6 off
+        ok, msg = self.bot.run_action("play:last")
+        self.assertTrue(ok, msg)
+        self.assertIn("; left out, torque off: J4 J5 J6", msg)
+        st = self.bot.board_takes()
+        self.assertEqual(st.play_mask, 0b000111)
+        self.assertIn("lead-in", st.play_msg)
+        self.assertIn(", then", st.play_msg)                         # a comma inside the last field
+        self.assertTrue(wait_for(lambda: self.bot.board_takes().play_state == 0, timeout=6.0))
+        self.assertEqual(self.bot.board_takes().play_msg, "REC_001.csv: done (left out, torque off: J4 J5 J6)")
+
     def test_actions_listed(self):
         cmds = [c for _g, _l, c in self.bot.actions()]
         for c in ("rec:toggle", "play:last", "log:toggle", "files"):

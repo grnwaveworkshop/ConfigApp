@@ -165,6 +165,7 @@ class BoardTakes:
     log_state: int          # as rec_state
     log_rows: int
     log_file: str
+    play_msg: str = ""      # the player's last word (CanBench 0.7.3+): why a play didn't start, how it ended
 
     REC_STATES = ("idle", "recording", "waiting for torque off to write", "writing")
     PLAY_STATES = ("idle", "loading", "lead-in", "playing")

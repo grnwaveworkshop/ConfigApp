@@ -345,7 +345,9 @@ class RobotClient:
         if tag != CATEGORY + "JR" or len(args) < 12:
             return None
         n = [int(a) if a.lstrip("-").isdigit() else 0 for a in args]
-        return BoardTakes(n[0], n[1], n[2], args[3], n[4], args[5], n[6], n[7], n[8], n[9], n[10], args[11])
+        # the player's last word (0.7.3+) runs to the end: it may hold commas
+        return BoardTakes(n[0], n[1], n[2], args[3], n[4], args[5], n[6], n[7], n[8], n[9], n[10], args[11],
+                          ",".join(args[12:]).strip())
 
     def read_file(self, name: str, progress: Callable[[int, int], None] | None = None) -> bytes | None:
         """<KFR> in 96-byte chunks. None if the file doesn't exist on the card."""

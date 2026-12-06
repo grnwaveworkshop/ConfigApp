@@ -10,7 +10,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.25.0] - 2026-12-05
+## [0.25.1] - 2026-12-05
+
+### Fixed
+- **Play last take said "loading" and nothing else** (Max): the board refused the take once it had
+  loaded and only its console said why. With CanBench 0.7.3 the Board row's status ends with the
+  player's last word (`<KJR>`'s new last field, `BoardTakes.play_msg`): why a play didn't start,
+  the joints it left out (torque off), how it ended. The Play last take tooltip says joints with
+  torque off are left out.
+- **The Card list was empty until List** (Trevor: "when I click on card it shows nothing"): the
+  card is listed on connecting and each time the board writes a take or a log, while every
+  joint's torque is off.
+- The CanBench help line said every joint goes off after a fault; since 0.7.2 the others hold.
+- **Simulated CanBench 0.7.3:** leaves out joints with torque off, refuses at once with none on or
+  a fault latched, and sends the player's last word in `<KJR>`.
+- Tests: a play with J4-J6 off, the refusal and the messages in `<KJR>`; the card listed without
+  List; the status line (201 pass).
+
 
 ### Added
 - **Joints tab, Go to Home / 0:** each row has a Home and a 0 button that send that one joint to

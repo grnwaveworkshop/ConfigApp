@@ -56,6 +56,7 @@ class _S:
     mix: list[str] = []             # local take files to process, in order
     seqs: list[str] = []            # [sequence.NAME]s in the local sequences.ini
     seqs_dirty = True
+    files_seen: tuple[str, str] | None = None   # (last take, last log) the board wrote: list the card when they change
 
 
 S = _S()
@@ -130,8 +131,9 @@ def build() -> None:
                              "once every joint is off (a card write can stall the CAN loop).")
             dpg.add_button(label="Play last take", tag="bp_play_last", callback=lambda: _action("play:last"))
             with dpg.tooltip(dpg.last_item()):
-                dpg.add_text("The board plays the take it wrote last. Every joint in the take needs torque on:\n"
-                             "they move to its first pose, follow it and stay at its last pose. Stop, Disable,\n"
+                dpg.add_text("The board plays the take it wrote last on the joints with torque on (CanBench\n"
+                             "0.7.3+: the take's other joints are left out, and the status says which). They\n"
+                             "move to its first pose, follow it and stay at its last pose. Stop, Disable,\n"
                              "E-STOP or Torque on for a playing joint end it; sliders are ignored meanwhile.")
             dpg.add_button(label="Log", tag="bp_log", width=80, callback=lambda: _action("log:toggle"))
             with dpg.tooltip(dpg.last_item()):
@@ -371,6 +373,24 @@ def _poll() -> None:
         S.polling = False
 
 
+def status_text(st, busy: str = "") -> str:
+    """The Board row's status: recorder, player, logger, then the player's last word (why a play
+    didn't start, what it left out, how it ended; CanBench 0.7.3+)."""
+    return (st.summary() + (f"   ·   {st.play_msg}" if st.play_msg else "")
+            + (f"   [{busy}...]" if busy else ""))
+
+
+def _auto_list(st) -> None:
+    """List the card once on connecting and whenever the board writes a take or a log, so the Card
+    list isn't empty until List is pressed. Only with torque off (the board refuses a card scan
+    while a joint holds); a missed one waits for the next new file or a List."""
+    files = (st.rec_file, st.log_file)
+    if files == S.files_seen or S.busy or _torque_on():
+        return
+    S.files_seen = files
+    _on_list()
+
+
 def update(connected: bool) -> None:
     """From joints_page.update() (~12 times a second)."""
     if S.link is None:
@@ -380,7 +400,7 @@ def update(connected: bool) -> None:
         dpg.set_value("bp_msg", S.msg)
     if not connected:
         if S.ok is not None:
-            S.ok, S.st = None, None
+            S.ok, S.st, S.files_seen = None, None, None
             dpg.configure_item("bp_group", show=False)
         return
     now = time.time()
@@ -410,6 +430,7 @@ def update(connected: bool) -> None:
     st = S.st
     if st is None:
         return
-    dpg.set_value("bp_status", st.summary() + (f"   [{S.busy}...]" if S.busy else ""))
+    _auto_list(st)
+    dpg.set_value("bp_status", status_text(st, S.busy))
     dpg.configure_item("bp_rec", label="Stop recording" if st.rec_state == 1 else "Record")
     dpg.configure_item("bp_log", label="Stop log" if st.log_state == 1 else "Log")

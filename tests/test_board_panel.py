@@ -51,6 +51,7 @@ class BoardPanelTest(unittest.TestCase):
             bp.build()
         self.refreshed = 0
         bp.S.ok, bp.S.st, bp.S.busy, bp.S.mix, bp.S.seqs, bp.S.card = None, None, "", [], [], {}
+        bp.S.files_seen = None
         bp.init(self.link, self._refreshed)
 
     def tearDown(self) -> None:
@@ -89,6 +90,8 @@ class BoardPanelTest(unittest.TestCase):
         bp._action("rec:toggle")
         self.done()
         self.assertTrue(wait_for(lambda: bp.S.st.rec_file == "REC/REC_001.csv"))
+        self.assertTrue(wait_for(lambda: bp.S.files_seen == ("REC/REC_001.csv", "")))   # listed by itself
+        self.done()
 
         self.link.enable()                                 # listing refused with torque on
         self.assertTrue(wait_for(lambda: self.link.enabled_mask))
@@ -148,7 +151,35 @@ class BoardPanelTest(unittest.TestCase):
         self.assertTrue(wait_for(lambda: bp.S.st.play_state == 0, timeout=8.0))
         self.assertIn("Play nod: done", self.sim.console)
 
+    def test_card_listed_without_pressing_list(self) -> None:
+        # The Card list was empty until List (Trevor, 2026-12-05): it lists on connecting and when a
+        # take is written, with torque off
+        self.assertTrue(wait_for(lambda: bp.S.files_seen is not None))
+        self.assertIn("Card: no takes or logs yet", self.done())
+        bp._action("rec:toggle")
+        self.done()
+        for i in range(20):
+            self.sim.hand_move(3, i * 1.0)
+            time.sleep(0.01)
+        bp._action("rec:toggle")
+        self.done()
+        self.assertTrue(wait_for(lambda: dpg.get_value("bp_card").startswith("REC/REC_001.csv")))
+
+    def test_status_shows_the_players_last_word(self) -> None:
+        self.assertTrue(wait_for(lambda: bp.S.ok))
+        self.done()
+        bp._action("play:last")
+        self.assertIn("no take written since power-up", self.done())
+        self.assertTrue(wait_for(lambda: "play idle" in dpg.get_value("bp_status")))
+        self.link.enable()
+        self.assertTrue(wait_for(lambda: self.link.enabled_mask))
+        bp._action("seq:nothing")
+        self.done()
+        self.assertTrue(wait_for(lambda: "·   no sequences.ini on the card" in dpg.get_value("bp_status")))
+
     def test_play_on_board_needs_a_take(self) -> None:
+        self.assertTrue(wait_for(lambda: bp.S.files_seen is not None))   # the first listing has run
+        self.done()
         bp._on_play_card()
         self.assertIn("Pick a take", self.done())
         bp._on_process()

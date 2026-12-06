@@ -25,7 +25,7 @@ import takeproc
 import takes
 from transport import Transport
 
-FW_INT = 701            # 0.7.1: sequences.ini and uploads up to 128 KB, 4096 steps a sequence (Sequencer 1.2)
+FW_INT = 703            # 0.7.3: a board play leaves out joints with torque off; <KJR> ends with the player's last word
 JOINTS = 6
 NAME_MAX = 15
 PARK_STALL_S = 1.0      # as Joints.cpp kParkStallMs
@@ -153,6 +153,7 @@ class SimCanBench(Transport):
         self._rec: dict = {"state": 0, "frames": [], "joints": [], "file": "", "end": "stopped"}
         self._log: dict = {"state": 0, "rows": [], "joints": [], "file": "", "end": "stopped"}
         self._play: dict | None = None     # Playback.cpp: name, lanes, lead, times, end
+        self._play_msg = ""                    # Playback::LastMessage(), <KJR>'s last field
         self.console: list[str] = []       # what the board would print (Serial), for tests
         self.sent: list[str] = []          # every frame body received, for tests
         self.t0 = time.monotonic()
@@ -657,7 +658,7 @@ class SimCanBench(Transport):
             pdur = int(pl["dur"] * 1000) if pl else 0
             pmask = pl["mask"] if pl else 0
             return self._reply(f"KJR,{r['state']},{len(r['frames'])},{rec_ms},{r['file']},{pstate},{pname},{pms},"
-                               f"{pdur},{pmask},{lg['state']},{len(lg['rows'])},{lg['file']}")
+                               f"{pdur},{pmask},{lg['state']},{len(lg['rows'])},{lg['file']},{self._play_msg}")
         if sub == "P":
             fields = rest[2:].split(",") if rest.startswith("P,") else []
             took = 0
@@ -977,14 +978,29 @@ class SimCanBench(Transport):
         self._print(f"REC {name} written: {len(r['frames'])} frames")
 
     # player
+    def _say(self, msg: str) -> None:
+        """Playback.cpp say(): the player's last word, kept for <KJR> and printed."""
+        self._play_msg = msg
+        self._print("Play " + msg)
+
     def _play_busy(self) -> str:
         if self._play:
             return f"already playing {self._play['name']}: stop it first"
         if self._rec["state"] == 1:
             return "recording: stop the take first"
+        if any(self.j[k].faulted for k in range(1, JOINTS + 1)):
+            return "a fault is latched: clear it first"
+        if not self.enabled_mask():
+            return "no joint has torque on: tick Torque first"
         return ""
 
     def _play_take(self, name: str) -> tuple[bool, str]:
+        ok, msg = self._play_take_inner(name)
+        if not ok and msg != self._play_msg:
+            self._say(msg)
+        return ok, msg
+
+    def _play_take_inner(self, name: str) -> tuple[bool, str]:
         why = self._play_busy()
         if why:
             return False, why
@@ -1010,6 +1026,12 @@ class SimCanBench(Transport):
         return self._play_start(path.split("/")[-1], lanes, "hold")
 
     def _play_sequence(self, name: str) -> tuple[bool, str]:
+        ok, msg = self._play_sequence_inner(name)
+        if not ok and msg != self._play_msg:
+            self._say(msg)
+        return ok, msg
+
+    def _play_sequence_inner(self, name: str) -> tuple[bool, str]:
         why = self._play_busy()
         if why:
             return False, why
@@ -1034,14 +1056,24 @@ class SimCanBench(Transport):
         return self._play_start(name, lanes, m.end)
 
     def _play_start(self, name: str, lanes: dict, end: str) -> tuple[bool, str]:
+        # Playback.cpp startLanes (0.7.3): joints with torque off are left out
+        left = [k for k in lanes if not self.j[k].enabled]
+        lanes = {k: tr for k, tr in lanes.items() if self.j[k].enabled}
+        left_txt = " ".join(f"J{k}" for k in left)
+        if not lanes:
+            msg = f"{name}: none of its joints has torque on ({left_txt}): tick Torque first"
+            self._say(msg)
+            return False, msg
         if any(self.j[k].faulted for k in range(1, JOINTS + 1)):
-            return False, f"{name}: a fault is latched: clear it first"
+            msg = f"{name}: a fault is latched: clear it first"
+            self._say(msg)
+            return False, msg
         for k in lanes:
             J = self.j[k]
-            if not J.enabled:
-                return False, f"{name}: J{k} has torque off: enable it first"
             if J.phase != "run":
-                return False, f"{name}: J{k} is parking or releasing"
+                msg = f"{name}: J{k} is parking or releasing"
+                self._say(msg)
+                return False, msg
         lead_speed = float(self._key_ms("play.leadSpeed", 20))
         lead = MIN_LEAD_S
         for k, tr in lanes.items():
@@ -1053,11 +1085,12 @@ class SimCanBench(Transport):
         dur = max(tr.t[-1] for tr in lanes.values()) / 1000.0
         mask = sum(1 << (k - 1) for k in lanes)
         self._play = {"name": name, "lanes": lanes, "from": {k: self.j[k].sp for k in lanes}, "lead": lead,
-                      "t0": time.monotonic(), "dur": dur, "mask": mask, "end": end, "state": 2, "elapsed": 0.0}
+                      "t0": time.monotonic(), "dur": dur, "mask": mask, "end": end, "state": 2, "elapsed": 0.0,
+                      "left": left_txt}
         if self._key_ms("log.auto", 0) and self._log["state"] == 0:
             self._play["logging"] = self._log_start()[0]
-        msg = f"{name}: lead-in {lead:.1f} s, then {dur:.1f} s"
-        self._print("Play " + msg)
+        msg = f"{name}: lead-in {lead:.1f} s, then {dur:.1f} s" + (f"; left out, torque off: {left_txt}" if left else "")
+        self._say(msg)
         return True, msg
 
     def _play_stop(self, why: str, arrive: bool = False) -> None:
@@ -1075,7 +1108,7 @@ class SimCanBench(Transport):
                     J.goal = J.sp + (J.spv * abs(J.spv) / (2 * amax) if amax > 0 else 0.0)
         if pl.get("logging"):
             self._log_stop("play ended")
-        self._print(f"Play {pl['name']}: {why}")
+        self._say(f"{pl['name']}: {why}" + (f" (left out, torque off: {pl['left']})" if pl.get("left") else ""))
 
     def _play_tick(self, now: float) -> None:
         pl = self._play
@@ -1095,6 +1128,7 @@ class SimCanBench(Transport):
                 return
             pl["state"] = 3
             pl["t0"] += pl["lead"]
+            self._say(f"{pl['name']}: playing" + (f" (left out, torque off: {pl['left']})" if pl.get("left") else ""))
             t -= pl["lead"]
         pl["elapsed"] = t
         if t >= pl["dur"]:
