@@ -10,6 +10,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-06
+
+### Added
+- **Web bridge for Motion Studio's Robot link:** a page can now read the robot's whole setup and send it a
+  sequence.
+  - `/api/state` says which robot it is and its firmware (`robot`, `fw`). `bridge.py` now fills `fw` too,
+    as the GUI already did.
+  - `GET /api/config`: every setting the robot reported (`<KN>`), with key, value, range, raw value and
+    scale, plus the coupled-limits status (`<KJL>`) on CanBench.
+  - `GET /api/card?name=sequences.ini` (or `jointlimits.ini`) reads that file from the card.
+  - `POST /api/card {"name": "sequences.ini", "text"}` writes it, up to 128 KB. The board keeps the old one
+    as `.bak`. It is refused while a joint has torque on (503, the board's reason) and by a `--read-only`
+    bridge (403). jointlimits.ini stays with the Limits tab.
+  - Every `/api/` path now checks the origin, not just `/api/state`.
+- Tests: the robot name and firmware in `/api/state`, `/api/config` (and its origin check), a card round
+  trip with a body over 4 KB, the files a page may not touch, the refusal with torque on, and a read-only
+  bridge refusing `/api/card`.
+
 ## [0.25.1] - 2026-12-05
 
 ### Fixed

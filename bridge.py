@@ -87,6 +87,7 @@ def main(argv: list[str] | None = None) -> int:
     fw = bot.ping()
     bot.refresh_params()
     link = JointLink()
+    link.fw_text = f"{fw // 10000}.{(fw // 100) % 100}.{fw % 100}"   # /api/state's "fw"
     bot.set_telemetry_handler(link.on_telemetry)
     if not link.attach(bot):
         print("This robot has no joints (<KJ> unanswered): CanBench, or RX-80B 2.10.0 and later")

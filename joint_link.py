@@ -293,6 +293,20 @@ class JointLink:
         """<KW>: write config.ini to the SD card."""
         return self._need().save()
 
+    def settings(self) -> list[dict]:
+        """Every setting as last read (<KN>) or set, in the robot's order: key, value and range in display
+        units (raw / scale) and raw (the web bridge's /api/config). [] without a robot."""
+        with self._lock:
+            bot = self._bot
+        if bot is None:
+            return []
+        out = []
+        for p in sorted(bot.params.values(), key=lambda q: q.id):
+            s = p.scale or 1
+            out.append({"key": p.key, "value": p.value / s, "min": p.vmin / s, "max": p.vmax / s,
+                        "raw": p.value, "scale": s})
+        return out
+
     # -- coupled limits (CanBench 0.6.0, jointlimits.ini) --------------------------- #
     def limits_status(self) -> tuple[int, int, str] | None:
         """<KJL>: (tables, blocked joint mask, "ok" / "none" / "line N: why"); None without limits."""

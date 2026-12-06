@@ -11,6 +11,13 @@ A small HTTP server on 127.0.0.1 (never the network) that
         POST /api/estop                       -> {"ok", "msg"}: msg = the robot's warning, if any
         POST /api/zero    {"joint": 2}
         POST /api/action  {"command": "home"}
+        GET  /api/config                     -> {"robot", "fw", "settings": [{key, value, min, max, raw, scale}],
+                                                "limits": {"tables", "blocked", "status"} or null}   (0.26.0)
+        GET  /api/card?name=sequences.ini    -> {"ok", "name", "text"}; 404 if the card has no such file (0.26.0)
+        POST /api/card    {"name": "sequences.ini", "text": "..."} -> {"ok", "bytes"}: write it to the card
+                                                (the robot keeps the old one as .bak; refused while a joint has
+                                                torque on, and by a read-only bridge)  (0.26.0)
+/api/state also says which robot (the profile's NAME) and its firmware ("robot", "fw"; 0.26.0).
 Serving the page from here keeps page and API on one origin, so no browser rule (mixed content,
 CORS, private-network access) is in the way.
 
@@ -33,12 +40,18 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from urllib.parse import parse_qs, urlsplit
+
+import profiles
 from joint_link import JointLink
 from protocol import ProtocolError
 
 DEFAULT_PORT = 8765
 BUILTIN_PAGE = Path(__file__).resolve().parent / "web" / "bridge.html"
 _READ_ONLY_POSTS = ("/api/disable", "/api/estop")   # all a read-only bridge accepts: torque off
+CARD_READ = ("sequences.ini", "jointlimits.ini")     # files a page may read from the card
+CARD_WRITE = ("sequences.ini",)                       # ... and write (jointlimits.ini stays with the Limits tab)
+CARD_MAX = 160 * 1024                                 # the board takes 128 KB of sequences.ini; JSON adds escapes
 
 
 class WebBridge:
@@ -110,9 +123,9 @@ class _Handler(BaseHTTPRequestHandler):
     def _json(self, code: int, obj) -> None:
         self._send(code, json.dumps(obj).encode(), "application/json")
 
-    def _body(self) -> dict:
+    def _body(self, limit: int = 4096) -> dict:
         n = int(self.headers.get("Content-Length") or 0)
-        if n <= 0 or n > 4096:
+        if n <= 0 or n > limit:
             return {}
         try:
             data = json.loads(self.rfile.read(n).decode() or "{}")
@@ -139,24 +152,49 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._send(HTTPStatus.NOT_FOUND, f"page not found: {e}".encode(), "text/plain")
         if path == "/test":
             return self._send(HTTPStatus.OK, BUILTIN_PAGE.read_bytes(), "text/html; charset=utf-8")
+        if path.startswith("/api/") and not self._origin_ok():
+            return self._json(HTTPStatus.FORBIDDEN, {"error": "origin not allowed"})
+        link = self.bridge.link
         if path == "/api/state":
-            if not self._origin_ok():
-                return self._json(HTTPStatus.FORBIDDEN, {"error": "origin not allowed"})
-            snap = self.bridge.link.snapshot()
-            link = self.bridge.link
+            snap = link.snapshot()
+            snap["robot"] = profiles.active.NAME if link.attached else ""
+            snap["fw"] = link.fw_text
             snap["bridge"] = {"version": self.bridge.version, "port": self.bridge.port,
                               "readOnly": self.bridge.read_only, "targetHz": link.target_hz,
                               "targetsSent": link.targets_sent, "keepalivesSent": link.keepalives_sent}
             return self._json(HTTPStatus.OK, snap)
+        if path == "/api/config":
+            limits = None
+            if link.attached and getattr(profiles.active, "JOINT_LIMITS", False):
+                try:
+                    st = link.limits_status()
+                    if st is not None:
+                        limits = {"tables": st[0], "blocked": st[1], "status": st[2]}
+                except ProtocolError:
+                    limits = None
+            return self._json(HTTPStatus.OK, {"robot": profiles.active.NAME if link.attached else "",
+                                              "fw": link.fw_text, "settings": link.settings(), "limits": limits})
+        if path == "/api/card":
+            name = parse_qs(urlsplit(self.path).query).get("name", [""])[0]
+            if name not in CARD_READ:
+                return self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"only {', '.join(CARD_READ)}"})
+            try:
+                data = link.read_card(name)
+            except ProtocolError as e:
+                return self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": str(e)})
+            if data is None:
+                return self._json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"no {name} on the card"})
+            return self._json(HTTPStatus.OK, {"ok": True, "name": name, "text": data.decode("utf-8", "replace")})
         self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
 
     def do_POST(self) -> None:  # noqa: N802
         self.bridge.requests += 1
-        body = self._body()     # read it first, even to refuse: a reply before the body can reset the connection
+        path = self.path.split("?", 1)[0]
+        body = self._body(CARD_MAX if path == "/api/card" else 4096)   # read it first, even to refuse: a reply
+        #                                                                before the body can reset the connection
         if not self._origin_ok():
             return self._json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "origin not allowed"})
         link = self.bridge.link
-        path = self.path.split("?", 1)[0]
         if self.bridge.read_only and path not in _READ_ONLY_POSTS:
             return self._json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "read-only bridge (--read-only): "
                                                      "only Disable and E-stop"})
@@ -182,6 +220,17 @@ class _Handler(BaseHTTPRequestHandler):
             if path == "/api/zero":
                 z = link.zero(int(body.get("joint", 0)))
                 return self._json(HTTPStatus.OK, {"ok": True, "zero": z})
+            if path == "/api/card":
+                name, text = body.get("name"), body.get("text")
+                if name not in CARD_WRITE or not isinstance(text, str):
+                    return self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"name must be one of "
+                                                               f"{', '.join(CARD_WRITE)}, with its text"})
+                data = text.encode("utf-8")
+                if len(data) > 128 * 1024:
+                    return self._json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"{name} is {len(data) // 1024} KB; "
+                                                               "the board takes 128 KB"})
+                link.write_card(name, data)
+                return self._json(HTTPStatus.OK, {"ok": True, "bytes": len(data)})
             if path == "/api/action":
                 cmd = str(body.get("command", "")).strip()
                 if not cmd or any(c in cmd for c in "<>,"):

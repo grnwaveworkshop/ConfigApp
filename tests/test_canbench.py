@@ -411,12 +411,51 @@ class JointLinkAndBridgeTest(unittest.TestCase):
         self.assertEqual([j["name"] for j in s["joints"]][:3], ["", "shoulder", ""])
         self.assertEqual(s["joints"][1]["label"], "J2 sim")       # the label is unchanged
 
+    def test_bridge_state_says_which_robot(self) -> None:
+        self.link.fw_text = "0.7.4"
+        code, s, _ = self._req("/api/state")
+        self.assertEqual(code, 200)
+        self.assertEqual(s["robot"], "CanBench")
+        self.assertEqual(s["fw"], "0.7.4")
+
+    def test_bridge_config_lists_every_setting(self) -> None:
+        code, c, _ = self._req("/api/config")
+        self.assertEqual(code, 200)
+        self.assertEqual(c["robot"], "CanBench")
+        keys = {s["key"]: s for s in c["settings"]}
+        self.assertEqual(len(keys), len(self.bot.params))
+        v = keys["joint.j1.maxVel"]
+        self.assertAlmostEqual(v["value"], v["raw"] / v["scale"])
+        self.assertLessEqual(v["min"], v["value"])
+        self.assertLessEqual(v["value"], v["max"])
+        self.assertIn("status", c["limits"])          # CanBench has coupled limits (none loaded here)
+        code, _c, _ = self._req("/api/config", origin="https://evil.example")
+        self.assertEqual(code, 403)
+
+    def test_bridge_card_round_trip(self) -> None:
+        text = "[sequence.ms_test]\nloop = 0\nstep = j1:100,1000\n" + "# pad\n" * 2000   # > 4 KB: a big body
+        code, r, _ = self._req("/api/card", {"name": "sequences.ini", "text": text})
+        self.assertEqual(code, 200, r)
+        self.assertEqual(r["bytes"], len(text.encode()))
+        code, r, _ = self._req("/api/card?name=sequences.ini")
+        self.assertEqual(code, 200)
+        self.assertEqual(r["text"], text)
+        code, r, _ = self._req("/api/card?name=config.ini")             # only the files a page needs
+        self.assertEqual(code, 400)
+        code, r, _ = self._req("/api/card", {"name": "jointlimits.ini", "text": "x"})
+        self.assertEqual(code, 400)
+        self.link.enable(1)                                              # the board refuses files with torque on
+        code, r, _ = self._req("/api/card", {"name": "sequences.ini", "text": "[sequence.a]\n"})
+        self.assertEqual(code, 503)
+        self.assertFalse(r["ok"])
+
     def test_read_only_bridge_moves_nothing(self) -> None:
         self.link.enable(1)
         here = self.bot.joint(1).goal
         self.bridge.read_only = True
         for path, body in (("/api/targets", {"deg": [25]}), ("/api/enable", {"mask": 63}),
-                           ("/api/zero", {"joint": 1}), ("/api/action", {"command": "home"})):
+                           ("/api/zero", {"joint": 1}), ("/api/action", {"command": "home"}),
+                           ("/api/card", {"name": "sequences.ini", "text": "[sequence.a]\n"})):
             code, r, _ = self._req(path, body)
             self.assertEqual(code, 403, path)
             self.assertFalse(r["ok"])
