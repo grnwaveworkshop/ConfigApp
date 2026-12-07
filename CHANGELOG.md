@@ -10,6 +10,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-06
+
+### Added
+- **Drive tab** (drive_page.py): drive a CanBench drive (Sparky) from the laptop in the board's BENCH mode
+  (CanBench `drive:bench`, no RC needed). Bench / Disarm / Clear, hold Forward / Back / Left / Right or
+  W/A/S/D / the arrows; `drive:vel:vx,wz` goes out at 10 Hz only while held, a stop on release, Space or
+  STOP stops. Its own thread, never the render loop. Shown while a joint robot (CanBench) is connected.
+  `drive` actions no longer drop the joints' keep-alive pose (JointLink). It drives AUTO too (CanBench
+  0.8.0: hold the RC's ch4 1 s, then the same keys, at full stick instead of bench scale).
+- **CanBench Dashboard: the wheels** (CanBench 0.8.0+ telemetry 0x100 / 0x200): Drive (mode, faults, RC
+  link, host age), RC input (channels 1-8, PWM us or SBUS counts, -1 = none), Wheels, VESCs (battery, online, ERPM, A, duty,
+  FET C) panels and RC / Wheels plots. Streams 0x3FF on connect; older CanBench ignores the high bits.
+
 ## [0.26.0] - 2026-12-06
 
 ### Added
@@ -27,6 +40,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Tests: the robot name and firmware in `/api/state`, `/api/config` (and its origin check), a card round
   trip with a body over 4 KB, the files a page may not touch, the refusal with torque on, and a read-only
   bridge refusing `/api/card`.
+
+## [0.25.2] - 2026-12-05
+
+### Changed
+- **Simulated CanBench 0.7.4:** board logs have a `jN.glitch` column after `jN.state` (always 0 in
+  the simulator: its readings don't jump), and the new `safety.glitchDeg` / `safety.glitchMs`
+  settings show up by themselves (read from CanBench's ConfigParams.def).
+- Tests: the log's `jN.glitch` column (201 pass).
 
 ## [0.25.1] - 2026-12-05
 

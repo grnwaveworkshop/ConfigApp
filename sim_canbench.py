@@ -1186,7 +1186,7 @@ class SimCanBench(Transport):
         for k in lg["joints"]:
             J = self.j[k]
             row += [round(J.goal, 1), round(J.eff, 1), round(J.sp, 1), round(J.spv), round(J.pos, 1), round(J.vel),
-                    round((J.sp - J.pos) * 0.02, 2), self.state(k)]
+                    round((J.sp - J.pos) * 0.02, 2), self.state(k), 0]     # glitch: the sim's readings don't jump
         lg["rows"].append(row)
         if len(lg["rows"]) >= lg["cap"]:
             self._log_stop("full")
@@ -1197,7 +1197,8 @@ class SimCanBench(Transport):
             return
         name = self._next_name("LOG")
         cols = "ms,tickUs,mode,follow,hostAgeMs" + "".join(
-            f",j{k}.goal,j{k}.eff,j{k}.sp,j{k}.spVel,j{k}.pos,j{k}.vel,j{k}.tau,j{k}.state" for k in lg["joints"])
+            f",j{k}.goal,j{k}.eff,j{k}.sp,j{k}.spVel,j{k}.pos,j{k}.vel,j{k}.tau,j{k}.state,j{k}.glitch"
+            for k in lg["joints"])
         lines = [f"# app=CanBench-sim  robot=CanBench  log.rateHz={lg['hz']}  log.rows={len(lg['rows'])}  log.end={lg['end']}",
                  cols] + [",".join(map(str, r)) for r in lg["rows"]]
         self.files[name] = ("\n".join(lines) + "\n").encode()

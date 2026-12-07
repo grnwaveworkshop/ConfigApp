@@ -259,7 +259,8 @@ class JointLink:
 
     # Actions that only read: everything else changes what the joints do (home, sweep, stop,
     # zero, enable, clear...), so the keep-alive must not resend the last slider pose after them
-    _READ_ONLY_ACTIONS = ("status", "scan", "dump", "param", "crash", "send")
+    _READ_ONLY_ACTIONS = ("status", "scan", "dump", "param", "crash", "send",
+                          "drive")     # the wheels (drive_page.py): leave the joints' pose alone
 
     def action(self, command: str) -> tuple[bool, str]:
         bot = self._need()

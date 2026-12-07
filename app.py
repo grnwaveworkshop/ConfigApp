@@ -55,6 +55,7 @@ import limits_page                                                      # noqa: 
 import pages as pages_mod                                                # noqa: E402
 import profiles                                                          # noqa: E402
 import terminal_page                                                     # noqa: E402
+import drive_page                                                        # noqa: E402
 from client import RobotClient                                           # noqa: E402
 from joint_link import JointLink                                         # noqa: E402
 from models import TelemetryFrame, TextInfo, scale_for_key               # noqa: E402
@@ -1289,7 +1290,7 @@ def build_layout() -> None:
         dpg.add_text("Disconnected", tag="status_text", color=(200, 200, 120))
         dpg.add_separator()
 
-        with dpg.tab_bar():
+        with dpg.tab_bar(tag="main_tabs"):
             with dpg.tab(label="Config"):
                 with dpg.group(horizontal=True):
                     dpg.add_button(label="Save to SD", callback=lambda: job_save())
@@ -1366,6 +1367,10 @@ def build_layout() -> None:
             with dpg.tab(label="Limits", tag="tab_limits", show=False):
                 limits_page.build()
 
+            # Wheels (CanBench drive: Sparky) from the laptop, in the board's bench mode
+            with dpg.tab(label="Drive", tag="tab_drive", show=False):
+                drive_page.build()
+
             if TERMINAL:
                 with dpg.tab(label="Terminal"):
                     terminal_page.build()
@@ -1407,6 +1412,7 @@ def main(argv: list[str] | None = None) -> int:
                      on_saved=job_refresh_actions)   # rules name the sequences the Actions tab lists
     joints_page.init(LINK, bridge_text=_bridge_text)
     limits_page.init(LINK, recorder=lambda: joints_page.S.recorder)   # one take recorder for both tabs
+    drive_page.init(LINK)
     if args.bridge:
         from bridge import DEFAULT_PAGE
         from webbridge import WebBridge
@@ -1526,6 +1532,10 @@ def main(argv: list[str] | None = None) -> int:
         dpg.configure_item("tab_limits", show=limits_on)
         if limits_on:
             limits_page.update()
+        drive_on = connected and LINK.attached
+        dpg.configure_item("tab_drive", show=drive_on)
+        sel = dpg.get_value("main_tabs")
+        drive_page.update(drive_on and sel in ("tab_drive", dpg.get_alias_id("tab_drive")))
         if TERMINAL:
             terminal_page.update()
         flush_dirty()

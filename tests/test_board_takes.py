@@ -172,6 +172,7 @@ class BoardTakesTest(unittest.TestCase):
         self.assertTrue(wait_for(lambda: self.bot.board_takes().log_file == "LOG/LOG_001.csv"))
         text = self.bot.read_file("LOG/LOG_001.csv").decode()
         self.assertIn("ms,tickUs,mode,follow,hostAgeMs,j1.goal,j1.eff", text)
+        self.assertIn("j1.state,j1.glitch", text)          # CanBench 0.7.4's column
 
 
 if __name__ == "__main__":

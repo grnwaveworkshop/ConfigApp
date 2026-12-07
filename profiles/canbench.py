@@ -26,8 +26,14 @@ TELEMETRY_GROUPS: list[tuple[str, int, list[str]]] = [
     ("state",    0x20, [f"st{j}" for j in _J] + [f"f{j}" for j in _J]),
     ("bus",      0x40, ["rx1", "tx1", "err1", "rx2", "tx2", "err2"]),
     ("diag",     0x80, ["tickHz", "hostAgeMs", "unclaimed"]),
+    # The wheels (CanBench 0.8.0+, Sparky's drive; older firmware keeps the low 8 bits of the mask
+    # and says so in <KT>, so asking costs nothing). dMode: 0 DISARMED, 1 MANUAL (RC), 2 AUTO,
+    # 3 ESTOP, 4 FAULT, 5 BENCH. rc1-rc8: channels 1-8 raw (PWM us on IO1-IO4 / S9-S12, or SBUS
+    # counts 172-992-1811), -1 = none
+    ("drive",    0x100, ["dMode", "dFaults", "rcLink"] + [f"rc{i}" for i in range(1, 9)] + ["outL", "outR", "hostAge"]),
+    ("vesc",     0x200, ["vIn", "vescOn", "erpmL", "erpmR", "ampL", "ampR", "dutyL", "dutyR", "fetL", "fetR"]),
 ]
-TELEMETRY_MASK_IMPLEMENTED = 0xFF
+TELEMETRY_MASK_IMPLEMENTED = 0x3FF
 
 MODE_NAMES: dict[int, str] = {0: "IDLE", 1: "ENABLED", 2: "LIVE", 3: "FAULT", 4: "SWEEP", 5: "PARK"}
 
@@ -61,17 +67,30 @@ DASHBOARD = {
                       ("err2", "error count", "{:4.0f}")]),
         ("Loop", [("tickHz", "control Hz", "{:6.0f}"), ("hostAgeMs", "host target age ms", "{:7.0f}"),
                   ("unclaimed", "unclaimed frames", "{:7.0f}")]),
+        ("Drive", [("dMode", "mode: 0 off 1 RC 2 auto 3 estop 4 fault 5 bench", "{:2.0f}"),
+                   ("dFaults", "fault bits", "{:4.0f}"), ("rcLink", "RC link (1 = up)", "{:2.0f}"),
+                   ("hostAge", "host command age ms (-1 never)", "{:7.0f}")]),
+        ("RC input (PWM us on S9-S12 / SBUS counts; -1 = none)",
+         [(f"rc{i}", f"ch{i}" + (f" (PWM S{8 + i})" if i <= 4 else ""), "{:5.0f}") for i in range(1, 9)]),
+        ("Wheels (fraction of full scale)", [("outL", "left", "{:+6.3f}"), ("outR", "right", "{:+6.3f}")]),
+        ("VESCs", [("vIn", "battery V", "{:5.2f}"), ("vescOn", "online (1 L, 2 R, 3 both)", "{:2.0f}"),
+                   ("erpmL", "left erpm", "{:6.0f}"), ("erpmR", "right erpm", "{:6.0f}"),
+                   ("ampL", "left A", "{:+6.1f}"), ("ampR", "right A", "{:+6.1f}"),
+                   ("dutyL", "left duty", "{:+6.3f}"), ("dutyR", "right duty", "{:+6.3f}"),
+                   ("fetL", "left FET C", "{:5.1f}"), ("fetR", "right FET C", "{:5.1f}")]),
     ],
     "plots": [
         ("Joint angles", "deg", [(f"p{j}", f"J{j}") for j in _J]),
         ("Torque", "N.m", [(f"t{j}", f"J{j}") for j in _J]),
+        ("RC input", "us / counts", [(f"rc{i}", f"ch{i}") for i in range(1, 9)]),
+        ("Wheels", "of full scale", [("outL", "left"), ("outR", "right")]),
     ],
 }
 
 DASHBOARD_CONTROLS: list[str] = ["enable", "disable", "estop", "clear", "home", "park", "scan"]
 
 # Start streaming on connect (app 0.16.0): the Joints tab needs live positions.
-AUTO_STREAM = (20, 0xFF)
+AUTO_STREAM = (20, 0x3FF)        # 0x100 / 0x200 the wheels (0.8.0+); older firmware ignores them
 
 # Joints tab (joints_page.py): what CanBench's joints have
 JOINT_SPEED_KEYS: dict[int, str] = {j: f"joint.j{j}.maxVel" for j in _J}
