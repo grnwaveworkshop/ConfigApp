@@ -25,8 +25,26 @@ import takeproc
 import takes
 from transport import Transport
 
-FW_INT = 703            # 0.7.3: a board play leaves out joints with torque off; <KJR> ends with the player's last word
+FW_INT = 900            # 0.9.0: AUTO (auto:on/off, <KJA>); 0.7.3: a board play leaves out joints with torque off
 JOINTS = 6
+
+
+def _hash1(i: int, s: int) -> float:
+    """droid-libs AliveMotion / Motion Studio hash1 (uint32 arithmetic)."""
+    h = (i * 374761393 + s * 668265263) & 0xFFFFFFFF
+    h = ((h ^ (h >> 13)) * 1274126177) & 0xFFFFFFFF
+    return (h ^ (h >> 16)) / 4294967295 * 2 - 1
+
+
+def _noise1(x: float, s: int) -> float:
+    i = math.floor(x)
+    f = x - i
+    w = f * f * f * (f * (f * 6 - 15) + 10)
+    return 2 * (_hash1(i, s) * f * (1 - w) + _hash1(i + 1, s) * (f - 1) * w)
+
+
+def _fbm(x: float, s: int) -> float:
+    return (_noise1(x, s) + 0.5 * _noise1(2.03 * x, s + 17) + 0.25 * _noise1(4.07 * x, s + 31)) / 1.75
 NAME_MAX = 15
 PARK_STALL_S = 1.0      # as Joints.cpp kParkStallMs
 PARK_SETTLE_S = 0.3     # as Joints.cpp kParkSettleMs, kStillDegS, kStillMaxMs
@@ -154,6 +172,8 @@ class SimCanBench(Transport):
         self._log: dict = {"state": 0, "rows": [], "joints": [], "file": "", "end": "stopped"}
         self._play: dict | None = None     # Playback.cpp: name, lanes, lead, times, end
         self._play_msg = ""                    # Playback::LastMessage(), <KJR>'s last field
+        self._auto: dict | None = None     # Auto.cpp: state, style, rest pose, fade (motion: smooth noise)
+        self._auto_msg = ""                    # Auto::LastMessage(), <KJA>'s last field
         self.console: list[str] = []       # what the board would print (Serial), for tests
         self.sent: list[str] = []          # every frame body received, for tests
         self.t0 = time.monotonic()
@@ -299,6 +319,8 @@ class SimCanBench(Transport):
             return 5
         if self._sweeping:
             return 4
+        if self._auto:
+            return 7
         if any(self.j[k].enabled and self.j[k].follow for k in range(1, JOINTS + 1)):
             return 6
         return 2 if self._streaming else 1
@@ -329,6 +351,7 @@ class SimCanBench(Transport):
                 if self.j[k].enabled and self.j[k].phase == "run" and not self.j[k].follow:
                     self.j[k].goal = self.j[k].sp
         self._play_tick(now)
+        self._auto_tick(now)
         steps = max(1, int(dt / 0.005))
         h = dt / steps
         ks = [k for k in range(1, JOINTS + 1) if self.used(k)]
@@ -659,6 +682,11 @@ class SimCanBench(Transport):
             pmask = pl["mask"] if pl else 0
             return self._reply(f"KJR,{r['state']},{len(r['frames'])},{rec_ms},{r['file']},{pstate},{pname},{pms},"
                                f"{pdur},{pmask},{lg['state']},{len(lg['rows'])},{lg['file']},{self._play_msg}")
+        if sub == "A":
+            a = self._auto
+            ms = int((time.monotonic() - a["t0"]) * 1000) if a else 0
+            return self._reply(f"KJA,{a['state'] if a else 0},{a['style'] if a else 0},{a['mask'] if a else 0},{ms},"
+                               f"{self._key_ms('arm.auto.amount', 50)},{self._key_ms('arm.auto.pace', 100)},{self._auto_msg}")
         if sub == "P":
             fields = rest[2:].split(",") if rest.startswith("P,") else []
             took = 0
@@ -855,6 +883,7 @@ class SimCanBench(Transport):
                                 else "none of those joints has torque on")
         if cmd == "stop":
             self._play_stop("stopped")
+            self._auto_end("stopped: holding")
             self._sweeping = False
             for k in range(1, JOINTS + 1):
                 if self.j[k].enabled and not self.j[k].phase.startswith("release"):
@@ -863,6 +892,9 @@ class SimCanBench(Transport):
             return True, "stopped: holding"
         if cmd == "status":
             return True, "printed on the console"
+        took = self._auto_action(cmd)
+        if took is not None:
+            return took
         took = self._takes_action(cmd)
         if took is not None:
             return took
@@ -895,8 +927,10 @@ class SimCanBench(Transport):
                 name = self._rec["file"]
                 if not name:
                     return False, "no take written since power-up: name one (play:REC_005)"
+            self._auto_end("a take started: AUTO off")
             return self._play_take(name)
         if cmd.startswith("seq:"):
+            self._auto_end("a sequence started: AUTO off")
             return self._play_sequence(cmd[4:])
         if cmd.startswith("log:"):
             a = cmd[4:]
@@ -1148,6 +1182,123 @@ class SimCanBench(Transport):
         lo, hi = self.limits(k)
         J.goal = max(lo, min(hi, goal))
         J.follow_rate = rate if J.goal == goal else 0.0
+
+    # AUTO (Auto.cpp, droid-libs AliveMotion). The sim moves every style with smooth noise
+    # (AliveMotion's STYLE_NOISE) so the state, the fades and the panel can be tried here
+    AUTO_STYLES = {1: "random", 2: "spring", 3: "noise", 4: "look around"}
+    AUTO_AMP = {1: 24.0, 2: 7.0, 3: 15.0}          # Alive::DefaultAmp by role
+    AUTO_ENTER_S = 0.6                              # Auto.cpp kEnterUs
+
+    def _auto_say(self, msg: str) -> None:
+        self._auto_msg = msg
+        self._print("Auto " + msg)
+
+    def _auto_action(self, cmd: str) -> tuple[bool, str] | None:
+        """Actions.cpp: auto, auto:on[,STYLE], auto:off. None = not one of these."""
+        if cmd == "auto":
+            a = self._auto
+            st = ("off", "entering", "running", "fading out")[a["state"] if a else 0]
+            name = f" {self.AUTO_STYLES[a['style']]}" if a else ""
+            return True, f"{st}{name}, mask {a['mask'] if a else 0}; last: {self._auto_msg}"
+        if not cmd.startswith("auto:"):
+            return None
+        arg = cmd[5:]
+        if arg == "off":
+            a = self._auto
+            if not a:
+                return True, "AUTO is off"
+            a["pending"] = 0
+            if a["state"] == 1:
+                self._auto_end("off: holding", arrive=True)
+                return True, "off: holding"
+            a["state"], a["fade_rate"] = 3, -1.0 / max(1e-3, self._key_ms("arm.auto.fadeMs", 1500) / 1000.0)
+            self._auto_say("fading out to the pose it started from")
+            return True, "fading out to the pose it started from"
+        m = re.match(r"on(?:,(\d+))?$", arg)
+        if not m:
+            return False, "use auto:on, auto:on,STYLE (1 random, 2 spring, 3 noise, 4 look around), auto:off or auto"
+        style = int(m.group(1)) if m.group(1) else self._key_ms("arm.auto.style", 1)
+        if style not in self.AUTO_STYLES:
+            return False, f"style {style}: use 1 random, 2 spring, 3 noise or 4 look around"
+        a = self._auto
+        if a:
+            if style == a["style"] and a["state"] != 3:
+                return True, f"already running {self.AUTO_STYLES[style]}"
+            a["pending"] = style
+            a["state"], a["fade_rate"] = 3, -1.0 / max(1e-3, self._key_ms("arm.auto.fadeMs", 1500) / 1000.0)
+            self._auto_say(f"switching to {self.AUTO_STYLES[style]}")
+            return True, f"switching to {self.AUTO_STYLES[style]}"
+        if self._play:
+            return False, "a take or sequence is playing: stop it first"
+        if any(self.j[k].faulted for k in range(1, JOINTS + 1)):
+            return False, "a fault is latched: clear it first"
+        ks = [k for k in range(1, JOINTS + 1) if self.j[k].enabled and self.j[k].phase == "run"
+              and self._key_ms(f"arm.auto.j{k}Role", 0) != 0]
+        if not ks:
+            return False, "no joint has torque on and a role (arm.auto.jNRole): tick Torque first"
+        now = time.monotonic()
+        for k in ks:
+            J = self.j[k]
+            J.follow, J.goal, J.follow_rate = True, J.sp, 0.0
+        self._streaming = False
+        self._auto = {"state": 1, "style": style, "pending": 0, "mask": sum(1 << (k - 1) for k in ks),
+                      "rest": {k: self.j[k].sp for k in ks}, "t0": now, "phase_t": now, "last": now,
+                      "fade": 0.0, "fade_rate": 0.0, "amt": self._key_ms("arm.auto.amount", 50) / 100.0,
+                      "ph": {k: 7.0 * k for k in ks}}
+        names = " ".join(f"J{k}" for k in ks)
+        msg = f"{self.AUTO_STYLES[style]} on {names}, {self._key_ms('arm.auto.amount', 50)} %"
+        self._auto_say("started: " + msg)
+        return True, msg
+
+    def _auto_end(self, why: str, arrive: bool = False) -> None:
+        a, self._auto = self._auto, None
+        if not a:
+            return
+        for k in a["rest"]:
+            J = self.j[k]
+            if J.follow:
+                J.follow = False
+                if not arrive:
+                    amax = float(self._get(k, "maxAcc", 240))
+                    J.goal = J.sp + (J.spv * abs(J.spv) / (2 * amax) if amax > 0 else 0.0)
+        self._auto_say(why)
+
+    def _auto_tick(self, now: float) -> None:
+        a = self._auto
+        if not a:
+            return
+        if any(not (self.j[k].enabled and self.j[k].follow) for k in a["rest"]):
+            self._auto_end("a joint stopped following: the others hold")
+            return
+        dt, a["last"] = now - a["last"], now
+        if a["state"] == 1:
+            for k, r in a["rest"].items():
+                self._follow_goal(k, r, 0.0)
+            if now - a["phase_t"] < self.AUTO_ENTER_S:
+                return
+            a["state"], a["phase_t"] = 2, now
+            a["fade_rate"] = 1.0 / max(1e-3, self._key_ms("arm.auto.fadeMs", 1500) / 1000.0)
+        target = self._key_ms("arm.auto.amount", 50) / 100.0
+        a["amt"] = min(target, a["amt"] + 0.4 * dt) if a["amt"] < target else max(target, a["amt"] - 0.4 * dt)
+        a["fade"] = max(0.0, min(1.0, a["fade"] + a["fade_rate"] * dt))
+        f = a["fade"]
+        g = a["amt"] * f * f * (3 - 2 * f)
+        pace = self._key_ms("arm.auto.pace", 100) / 100.0
+        for k, r in a["rest"].items():
+            role = self._key_ms(f"arm.auto.j{k}Role", 0)
+            lo, hi = self.limits(k)
+            amp = min(self.AUTO_AMP.get(role, 0.0), 0.2 * (hi - lo)) if hi > lo else self.AUTO_AMP.get(role, 0.0)
+            a["ph"][k] += dt * pace * (0.16 + 0.025 * ((k - 1) % 7))
+            off = g * amp * 1.7 * _fbm(a["ph"][k], (k - 1) * 101 + 7)
+            self._follow_goal(k, r + off, 0.0)
+        if a["state"] == 3 and a["fade"] <= 0.0:
+            if a["pending"]:
+                a["style"], a["pending"], a["state"], a["phase_t"], a["fade_rate"] = a["pending"], 0, 1, now, 0.0
+                self._auto_say(f"now {self.AUTO_STYLES[a['style']]}")
+                return
+            for k, r in a["rest"].items():
+                self._follow_goal(k, r, 0.0)
+            self._auto_end("off: back at the pose it started from, holding", arrive=True)
 
     # logger
     def _log_start(self) -> tuple[bool, str]:

@@ -1,10 +1,13 @@
 """The Joints tab's "On the board" panel (CanBench 0.7.0+): takes, logs and sequences that live
 on the robot's SD card, and the PC side that turns takes into sequences.
 
-Shown only when the robot answers <KJR> (joint_link.JointLink.board_takes). Three rows:
+Shown only when the robot answers <KJR> (joint_link.JointLink.board_takes). Rows:
 - Board: Record / Play last take / Log / Stop on the board itself (rec:toggle, play:last,
   log:toggle, stop) and its status (<KJR>, polled twice a second). A take is written to
   REC/REC_NNN.csv once every joint is off; a log to LOG/LOG_NNN.csv.
+- Auto (CanBench 0.9.0+, <KJA>): alive motion run by the board itself, no PC needed once it
+  starts: the style, Start AUTO / AUTO off (auto:on,N / auto:off), Size and Pace (arm.auto.amount
+  and pace, set live: the board eases to them).
 - Card: list the card (torque off: the board refuses a folder scan while a joint holds), download
   a take (takes/<robot>/board_REC_NNN.csv, next to the PC's own takes) or a log
   (takes/<robot>/logs/), or play a take on the board (play:REC_NNN).
@@ -63,6 +66,11 @@ class _S:
     seqs: list[str] = []            # [sequence.NAME]s in the local sequences.ini
     seqs_dirty = True
     files_seen: tuple[str, str] | None = None   # (last take, last log) the board wrote: list the card when they change
+    auto_ok: bool | None = None     # None: not asked yet; False: firmware without AUTO (before 0.9.0)
+    auto = None                     # models.BoardAuto, last polled
+    auto_seeded = False             # Size and Pace read from the robot since connecting
+    auto_want: dict[str, int] = {}  # settings to send (the sliders), sent one batch at a time
+    auto_sending = False
 
 
 S = _S()
@@ -156,6 +164,37 @@ def build() -> None:
             dpg.add_button(label="Stop", callback=lambda: _action("stop"))
             dpg.add_spacer(width=10)
             dpg.add_text("", tag="bp_status", color=(150, 200, 255))
+        with dpg.group(horizontal=True, tag="bp_auto_row", show=False):
+            dpg.add_text("Auto: ", color=(160, 160, 160))
+            dpg.add_combo(AUTO_STYLES, tag="bp_auto_style", default_value=AUTO_STYLES[3], width=170,
+                          callback=_on_auto_style)
+            with dpg.tooltip(dpg.last_item()):
+                dpg.add_text("How Max moves in AUTO (droid-libs AliveMotion, Motion Studio's Alive styles):\n"
+                             "Random move and pause: each joint on its own, a smooth move, a wait (Bob's AUTO).\n"
+                             "Spring: random targets chased through a soft spring, never quite still.\n"
+                             "Smooth noise: every joint drifts slowly.\n"
+                             "Look around: glances (turn and nod on the head joints), the base follows slowly,\n"
+                             "the body breathes. Changing it while AUTO runs fades one out and the other in.")
+            dpg.add_button(label="Start AUTO", tag="bp_auto_btn", width=110, callback=_on_auto)
+            with dpg.tooltip(dpg.last_item()):
+                dpg.add_text("The board moves the joints that have torque on and a role (arm.auto.jNRole)\n"
+                             "around the pose they are in now, by itself: ConfigApp and Motion Studio can be\n"
+                             "closed or in the background. AUTO off fades back to that pose and holds.\n"
+                             "Stop, E-STOP, Disable, Home, Park or a play end it at once (the joints hold).")
+            dpg.add_text("Size")
+            dpg.add_slider_int(tag="bp_auto_amount", default_value=50, min_value=5, max_value=200, width=110,
+                               format="%d %%", callback=lambda s, v: _auto_set("arm.auto.amount", v))
+            with dpg.tooltip(dpg.last_item()):
+                dpg.add_text("arm.auto.amount: 100 % = base 24, body 7, head 15 deg each way (cut to 20 %\n"
+                             "of each joint's travel). Set live: the board eases to it. Save to keep it.")
+            dpg.add_text("Pace")
+            dpg.add_slider_int(tag="bp_auto_pace", default_value=100, min_value=30, max_value=250, width=110,
+                               format="%d %%", callback=lambda s, v: _auto_set("arm.auto.pace", v))
+            with dpg.tooltip(dpg.last_item()):
+                dpg.add_text("arm.auto.pace: above 100 % moves and glances come more often. Speeds stay\n"
+                             "under arm.auto.maxVel and maxAcc.")
+            dpg.add_spacer(width=10)
+            dpg.add_text("", tag="bp_auto_status", color=(150, 200, 255))
         with dpg.group(horizontal=True):
             dpg.add_text("Card: ", color=(160, 160, 160))
             dpg.add_combo([], tag="bp_card", width=220)
@@ -222,6 +261,65 @@ def build() -> None:
                 dpg.add_text("seq:NAME from the card's sequences.ini. Every joint it moves needs torque on:\n"
                              "they move to its start pose, play it, then hold its last pose (end = home: go home).")
         dpg.add_text("", tag="bp_msg", color=(230, 200, 120), wrap=1000)
+
+
+# --------------------------------------------------------------------------- AUTO
+AUTO_STYLES = ["1 Random move and pause", "2 Spring", "3 Smooth noise", "4 Look around"]
+
+
+def _style_pick() -> int:
+    v = dpg.get_value("bp_auto_style") or ""
+    return int(v[0]) if v[:1].isdigit() else 1
+
+
+def _on_auto(*_a) -> None:
+    a = S.auto
+    _action("auto:off" if a is not None and a.on and a.state != 3 else f"auto:on,{_style_pick()}")
+
+
+def _on_auto_style(*_a) -> None:
+    a = S.auto
+    if a is not None and a.on and a.style != _style_pick():
+        _action(f"auto:on,{_style_pick()}")       # running: switch (fade out, fade in)
+
+
+def _auto_set(key: str, value: int) -> None:
+    """A slider moved: send it (RAM), the latest value only, off the render thread."""
+    S.auto_want[key] = int(value)
+    if S.auto_sending or S.link is None:
+        return
+    S.auto_sending = True
+
+    def run() -> None:
+        try:
+            while S.auto_want:
+                k, v = S.auto_want.popitem()
+                try:
+                    S.link.set_param(k, v)
+                except ProtocolError as e:
+                    _note(f"✗ {k}: {e}")
+        finally:
+            S.auto_sending = False
+    threading.Thread(target=run, daemon=True).start()
+
+
+def _seed_auto() -> None:
+    """Size, Pace and the style from the robot's settings, once per connection."""
+    for tag, key in (("bp_auto_amount", "arm.auto.amount"), ("bp_auto_pace", "arm.auto.pace")):
+        p = S.link.param(key)
+        if p is not None:
+            dpg.set_value(tag, p[0])
+    p = S.link.param("arm.auto.style")
+    if p is not None and 1 <= p[0] <= len(AUTO_STYLES):
+        dpg.set_value("bp_auto_style", AUTO_STYLES[p[0] - 1])
+    S.auto_seeded = True
+
+
+def auto_status_text(a) -> str:
+    """The Auto row's status, then its last word (how it ended, a switch); not "started: ..." while
+    it runs (the summary says the same)."""
+    say = a.msg if a.msg and not (a.on and a.msg.startswith("started")) else ""
+    return a.summary() + (f"   ·   {say}" if say else "")
 
 
 # --------------------------------------------------------------------------- card
@@ -414,6 +512,10 @@ def _poll() -> None:
         st = S.link.board_takes()
         S.ok = st is not None
         S.st = st
+        if st is not None and S.auto_ok is not False:
+            a = S.link.board_auto()
+            S.auto_ok = a is not None
+            S.auto = a
     except ProtocolError:
         pass                         # a missed reply: ask again next time
     finally:
@@ -449,6 +551,7 @@ def update(connected: bool) -> None:
     if not connected:
         if S.ok is not None:
             S.ok, S.st, S.files_seen = None, None, None
+            S.auto_ok, S.auto, S.auto_seeded = None, None, False
             dpg.configure_item("bp_group", show=False)
         return
     now = time.time()
@@ -487,5 +590,13 @@ def update(connected: bool) -> None:
         return
     _auto_list(st)
     dpg.set_value("bp_status", status_text(st, S.busy))
+    if bool(S.auto_ok) != dpg.is_item_shown("bp_auto_row"):
+        dpg.configure_item("bp_auto_row", show=bool(S.auto_ok))
+    a = S.auto
+    if S.auto_ok and a is not None:
+        if not S.auto_seeded:
+            _seed_auto()
+        dpg.set_value("bp_auto_status", auto_status_text(a))
+        dpg.configure_item("bp_auto_btn", label="AUTO off" if a.on and a.state != 3 else "Start AUTO")
     dpg.configure_item("bp_rec", label="Stop recording" if st.rec_state == 1 else "Record")
     dpg.configure_item("bp_log", label="Stop log" if st.log_state == 1 else "Log")

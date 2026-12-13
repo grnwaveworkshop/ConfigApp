@@ -33,7 +33,7 @@ TARGET_HZ = 25              # most target frames per second (the robot's limiter
 KEEPALIVE_S = 0.2           # resend the last pose this often while enabled (robot host timeout 0.5 s)
 TABLE_REFRESH_S = 2.0
 STATES = {0: "off", 1: "no reply", 2: "ready", 3: "enabled", 4: "fault", 5: "bad config"}
-MODES = {0: "idle", 1: "enabled", 2: "live", 3: "fault", 4: "sweep", 5: "park"}   # CanBench's; others: the profile's
+MODES = {0: "idle", 1: "enabled", 2: "live", 3: "fault", 4: "sweep", 5: "park", 6: "play", 7: "auto"}   # CanBench's; others: the profile's
 
 
 def _setting(bot: RobotClient | None, key: str | None) -> float | None:
@@ -330,6 +330,10 @@ class JointLink:
     def board_takes(self):
         """<KJR>: the board's recorder, player and logger (models.BoardTakes); None without them."""
         return self._need().board_takes()
+
+    def board_auto(self):
+        """<KJA>: AUTO on the board (models.BoardAuto); None without it (before CanBench 0.9.0)."""
+        return self._need().board_auto()
 
     def card_files(self) -> list[tuple[str, int]]:
         """<KFL>: (name, bytes) of the files on the card ConfigApp may read. Refused (ProtocolError)

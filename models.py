@@ -151,6 +151,32 @@ class JointInfo:
 
 
 @dataclass
+class BoardAuto:
+    """<KJA> (CanBench 0.9.0+): AUTO, alive motion on the board."""
+    state: int              # 0 off, 1 entering, 2 running, 3 fading out
+    style: int              # 1 random, 2 spring, 3 noise, 4 look around; 0 when off
+    mask: int               # the joints it moves
+    ms: int                 # since it started
+    amount: int             # arm.auto.amount (%)
+    pace: int               # arm.auto.pace (%)
+    msg: str = ""           # its last word: how it started, how it ended
+
+    STATES = ("off", "entering", "running", "fading out")
+    STYLES = {1: "Random move and pause", 2: "Spring", 3: "Smooth noise", 4: "Look around"}
+
+    @property
+    def on(self) -> bool:
+        return self.state != 0
+
+    def summary(self) -> str:
+        if not self.state:
+            return "AUTO off"
+        st = self.STATES[self.state] if 0 <= self.state < 4 else str(self.state)
+        joints = " ".join(f"J{k}" for k in range(1, 7) if self.mask & (1 << (k - 1)))
+        return f"AUTO {st}: {self.STYLES.get(self.style, self.style)} on {joints}, {self.ms // 1000} s"
+
+
+@dataclass
 class BoardTakes:
     """<KJR> (CanBench 0.7.0+): the board's recorder, player and logger."""
     rec_state: int          # 0 idle, 1 recording, 2 waiting for every joint off to write, 3 writing

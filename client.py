@@ -19,7 +19,7 @@ from collections.abc import Callable
 
 import models
 import profiles
-from models import BoardTakes, JointInfo, ParamInfo, ProfilerStatus, ProfileSection, TelemetryFrame, TextInfo
+from models import BoardAuto, BoardTakes, JointInfo, ParamInfo, ProfilerStatus, ProfileSection, TelemetryFrame, TextInfo
 from protocol import CATEGORY, Protocol, ProtocolError, split_frame
 from transport import Transport
 
@@ -348,6 +348,14 @@ class RobotClient:
         # the player's last word (0.7.3+) runs to the end: it may hold commas
         return BoardTakes(n[0], n[1], n[2], args[3], n[4], args[5], n[6], n[7], n[8], n[9], n[10], args[11],
                           ",".join(args[12:]).strip())
+
+    def board_auto(self) -> BoardAuto | None:
+        """<KJA> (CanBench 0.9.0+): AUTO on the board. None from firmware without it."""
+        tag, args = split_frame(self.proto.request(f"{CATEGORY}JA"))
+        if tag != CATEGORY + "JA" or len(args) < 6:
+            return None
+        n = [int(a) if a.lstrip("-").isdigit() else 0 for a in args[:6]]
+        return BoardAuto(n[0], n[1], n[2], n[3], n[4], n[5], ",".join(args[6:]).strip())
 
     def read_file(self, name: str, progress: Callable[[int, int], None] | None = None) -> bytes | None:
         """<KFR> in 96-byte chunks. None if the file doesn't exist on the card."""

@@ -10,6 +10,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-13
+
+AUTO on the board (CanBench 0.9.0): Trevor found Motion Studio's Alive motion stopped when its
+page wasn't in front, and wanted it on the board.
+
+### Added
+- **Joints tab, Board rows: an Auto row** (shown when the robot answers `<KJA>`): the style
+  (Random move and pause, Spring, Smooth noise, Look around), **Start AUTO / AUTO off**
+  (`auto:on,N` / `auto:off`; changing the style while it runs switches it), **Size** and **Pace**
+  sliders (`arm.auto.amount` / `pace`, sent live to RAM; the board eases to them), and its status
+  (`<KJA>`, polled with `<KJR>`). Once started, ConfigApp and Motion Studio can be closed.
+- `RobotClient.board_auto()`, `JointLink.board_auto()`, `models.BoardAuto`; robot modes 6 PLAY and
+  7 AUTO named.
+- **Simulated CanBench:** AUTO (`auto:on/off`, `<KJA>`, entering, fades, switches, what ends it);
+  every style moves with smooth noise there. Tests: `tests/test_board_auto.py` and the panel's
+  Auto row (207 pass).
+
 ## [0.28.0] - 2026-12-13
 
 Trevor: a take downloaded from the card wasn't picked for Process, and Add picked couldn't reach it.

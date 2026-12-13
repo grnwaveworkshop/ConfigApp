@@ -52,6 +52,7 @@ class BoardPanelTest(unittest.TestCase):
         self.refreshed = 0
         bp.S.ok, bp.S.st, bp.S.busy, bp.S.mix, bp.S.seqs, bp.S.card = None, None, "", [], [], {}
         bp.S.files_seen = None
+        bp.S.auto_ok, bp.S.auto, bp.S.auto_seeded = None, None, False
         bp.init(self.link, self._refreshed)
 
     def tearDown(self) -> None:
@@ -179,6 +180,26 @@ class BoardPanelTest(unittest.TestCase):
         bp._action("seq:nothing")
         self.done()
         self.assertTrue(wait_for(lambda: "·   no sequences.ini on the card" in dpg.get_value("bp_status")))
+
+    def test_auto_row(self) -> None:
+        self.assertTrue(wait_for(lambda: bp.S.auto_ok))
+        self.assertTrue(dpg.is_item_shown("bp_auto_row"))
+        self.assertIn("AUTO off", dpg.get_value("bp_auto_status"))
+        self.assertEqual(dpg.get_item_label("bp_auto_btn"), "Start AUTO")
+        self.assertEqual(dpg.get_value("bp_auto_amount"), 50)             # read from the robot
+        bp._auto_set("arm.auto.amount", 80)                                # the Size slider
+        self.assertTrue(wait_for(lambda: self.link.param("arm.auto.amount")[0] == 80))
+        self.link.enable()
+        self.assertTrue(wait_for(lambda: self.link.enabled_mask))
+        dpg.set_value("bp_auto_style", bp.AUTO_STYLES[1])
+        bp._on_auto()
+        self.done()
+        self.assertTrue(wait_for(lambda: dpg.get_item_label("bp_auto_btn") == "AUTO off"))
+        self.assertTrue(wait_for(lambda: "Spring" in dpg.get_value("bp_auto_status")))
+        bp._on_auto()                                                      # AUTO off: fades out
+        self.done()
+        self.assertTrue(wait_for(lambda: bp.S.auto.state == 0, timeout=6.0))
+        self.assertEqual(dpg.get_item_label("bp_auto_btn"), "Start AUTO")
 
     def test_play_on_board_needs_a_take(self) -> None:
         self.assertTrue(wait_for(lambda: bp.S.files_seen is not None))   # the first listing has run
