@@ -278,6 +278,19 @@ class JsonTest(unittest.TestCase):
             tp.motion_from_json(json.dumps({"format": "robot-lamp-sequence", "poses": [{"j": [0] * 6}]}))
 
 
+class ProcessTest(unittest.TestCase):
+    def test_pose_cap_passes_through(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "REC_001.csv"
+            write_take(make_take(seconds=20, noise=0.3), p)
+            capped = tp.process([p], 0.0, 0.05, max_keys=12)            # the editors' kind of cap
+            self.assertLessEqual(len(capped.times), 12)
+            self.assertIn("12 poses", capped.limited)
+            full = tp.process([p], 0.0, 0.05, max_keys=tp.MAX_STEPS)     # the board's: more keys, closer
+            self.assertGreater(len(full.times), 12)
+            self.assertLess(full.max_err, capped.max_err)
+
+
 class CommandLineTest(unittest.TestCase):
     def test_files(self):
         with tempfile.TemporaryDirectory() as d:

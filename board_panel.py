@@ -8,10 +8,11 @@ Shown only when the robot answers <KJR> (joint_link.JointLink.board_takes). Thre
 - Card: list the card (torque off: the board refuses a folder scan while a joint holds), download
   a take (takes/<robot>/board_REC_NNN.csv, next to the PC's own takes) or a log
   (takes/<robot>/logs/), or play a take on the board (play:REC_NNN).
-- Sequence: the takes to use (Add picked = the Takes list's pick; several are joined in order),
-  Smooth (low-pass Hz, 0 = off), Tolerance (deg the keys may stray from the take), Curve, Name ->
-  Process (takeproc.process): writes the [sequence.NAME] into takes/<robot>/sequences.ini and
-  NAME.json for Motion Studio. Import JSON brings an edited Motion Studio sequence back into
+- Sequence: the take to use, picked in this row (a take downloaded from the card is picked by
+  itself; Add joins several in order), Smooth (low-pass Hz, 0 = off), Tolerance (deg the keys may
+  stray from the take), Curve, Name -> Process (takeproc.process): writes the [sequence.NAME]
+  into takes/<robot>/sequences.ini (up to the board's 4096 steps) and NAME.json for Motion
+  Studio (at most its 200 poses, so it may be coarser). Import JSON brings an edited Motion Studio sequence back into
   sequences.ini. Upload sends sequences.ini to the card (torque off); Play sequence runs
   seq:NAME on the board's Sequencer (torque on).
 Card and file work runs on a short-lived thread, one job at a time; its result shows under the
@@ -38,12 +39,14 @@ POLL_S = 0.5
 # Trevor's Motion Studio page (RobotArm/tools/motion-studio): load NAME.json there, edit, save,
 # then Import JSON here
 MOTION_STUDIO_URL = "https://claude.ai/artifact/6DqxzsZSUYbhy6PbC8R8aN"
+_MIX_NONE = "(Process uses the take shown)"
 _SEQ_HEAD = re.compile(r"^\s*\[\s*sequence\.([^\]\s]+)\s*\]", re.I | re.M)
 
 
 class _S:
     link: JointLink | None = None
     refresh_takes: Callable[[], None] = staticmethod(lambda: None)
+    on_pick: Callable[[], None] = staticmethod(lambda: None)   # the Takes row's pick changed (joints_page)
     ok: bool | None = None          # None: not asked yet; False: this robot has no board takes
     st = None                       # models.BoardTakes, last polled
     next_poll = 0.0
@@ -53,6 +56,9 @@ class _S:
     msg_new = False
     card: dict[str, str] = {}       # combo label -> file name on the card
     card_new = False                # card listed on a thread: show it on the next update
+    card_pick = ""                  # a card file to pick once listed (a take the board just wrote)
+    takes_dirty = True              # re-read the local takes for the Sequence row's list
+    take_pick = ""                  # a local take to pick on the next update (just downloaded)
     mix: list[str] = []             # local take files to process, in order
     seqs: list[str] = []            # [sequence.NAME]s in the local sequences.ini
     seqs_dirty = True
@@ -62,9 +68,17 @@ class _S:
 S = _S()
 
 
-def init(link: JointLink, refresh_takes: Callable[[], None]) -> None:
+def init(link: JointLink, refresh_takes: Callable[[], None],
+         on_pick: Callable[[], None] | None = None) -> None:
     S.link = link
     S.refresh_takes = refresh_takes
+    S.on_pick = on_pick or (lambda: None)
+    S.takes_dirty = True
+
+
+def mark_takes_dirty() -> None:
+    """The takes folder changed (joints_page: a PC take saved, Refresh): list it again."""
+    S.takes_dirty = True
 
 
 def _note(msg: str) -> None:
@@ -157,12 +171,17 @@ def build() -> None:
             dpg.add_button(label="Folder", callback=lambda: takes.open_folder(takes.takes_dir()))
         with dpg.group(horizontal=True):
             dpg.add_text("Sequence:", color=(160, 160, 160))
-            dpg.add_button(label="Add picked", callback=_on_add)
+            dpg.add_combo([], tag="bp_take", width=220)
             with dpg.tooltip(dpg.last_item()):
-                dpg.add_text("Adds the take picked in the Takes list. Several takes are joined in order\n"
-                             "(1 s apart; a joint a take doesn't move holds). None added: the picked take.")
+                dpg.add_text("The take to make a sequence from (takes/<robot>, newest first). A take you\n"
+                             "Download from the card is picked here by itself.")
+            dpg.add_button(label="Add", callback=_on_add)
+            with dpg.tooltip(dpg.last_item()):
+                dpg.add_text("Adds the take shown to the list to join. Several takes are joined in order\n"
+                             "(1 s apart; a joint a take doesn't move holds). None added: Process uses the\n"
+                             "take shown.")
             dpg.add_button(label="Clear", callback=_on_clear)
-            dpg.add_text("", tag="bp_mix", color=(200, 200, 200))
+            dpg.add_text(_MIX_NONE, tag="bp_mix", color=(200, 200, 200))
         with dpg.group(horizontal=True):
             dpg.add_spacer(width=62)
             dpg.add_text("Smooth")
@@ -206,7 +225,7 @@ def build() -> None:
 
 
 # --------------------------------------------------------------------------- card
-def _on_list(*_a) -> None:
+def _on_list(*_a, pick: str = "") -> None:
     if _torque_on():
         _note("Torque off first: the board won't scan its card while a joint holds")
         return
@@ -216,6 +235,7 @@ def _on_list(*_a) -> None:
         found = [(n, size) for n, size in files if n.upper().startswith(("REC/", "LOG/"))]
         found.sort(reverse=True)                      # newest takes first, then the logs
         S.card = {f"{n}  ({size / 1024:.0f} KB)": n for n, size in found}
+        S.card_pick = pick
         S.card_new = True                             # the render thread shows it (update)
         takes_n = sum(1 for n, _ in found if n.upper().startswith("REC/"))
         return f"Card: {takes_n} takes, {len(found) - takes_n} logs" if found else "Card: no takes or logs yet"
@@ -257,7 +277,11 @@ def _on_download(*_a) -> None:
         path = _download_path(name, data)
         path.write_bytes(data)
         if path.suffix.lower() == ".csv" and path.parent == takes.takes_dir():
+            S.take_pick = path.name                    # picked in the Sequence row and the Takes row
+            S.takes_dirty = True
             S.refresh_takes()
+            return (f"Downloaded {name} -> {path.relative_to(takes.TAKES_DIR.parent)}  ({len(data) / 1024:.0f} KB). "
+                    f"Picked for Process.")
         return f"Downloaded {name} -> {path.relative_to(takes.TAKES_DIR.parent)}  ({len(data) / 1024:.0f} KB)"
     _job(f"download {name}", run)
 
@@ -272,9 +296,9 @@ def _on_play_card(*_a) -> None:
 
 # --------------------------------------------------------------------------- sequences
 def _on_add(*_a) -> None:
-    name = dpg.get_value("jt_take")
+    name = dpg.get_value("bp_take")
     if not name:
-        _note("Pick a take in the Takes list first")
+        _note("No take to add: record one, or Download one from the card")
         return
     S.mix.append(name)
     dpg.set_value("bp_mix", " + ".join(S.mix))
@@ -282,7 +306,7 @@ def _on_add(*_a) -> None:
 
 def _on_clear(*_a) -> None:
     S.mix = []
-    dpg.set_value("bp_mix", "")
+    dpg.set_value("bp_mix", _MIX_NONE)
 
 
 def _save_sequence(m: tp.Motion) -> str:
@@ -295,26 +319,34 @@ def _save_sequence(m: tp.Motion) -> str:
 
 
 def _on_process(*_a) -> None:
-    names = list(S.mix) or ([dpg.get_value("jt_take")] if dpg.get_value("jt_take") else [])
+    names = list(S.mix) or ([dpg.get_value("bp_take")] if dpg.get_value("bp_take") else [])
     if not names:
-        _note("Pick a take in the Takes list (or Add several) first")
+        _note("No take to process: record one, or Download one from the card")
         return
     cutoff, tol = float(dpg.get_value("bp_smooth")), float(dpg.get_value("bp_tol"))
     curve, name = dpg.get_value("bp_curve") or "pchip", (dpg.get_value("bp_name") or "").strip()
 
     def run() -> str:
         folder = takes.takes_dir()
-        m = tp.process([folder / n for n in names], cutoff, tol, curve, True, 1000, name)
+        paths = [folder / n for n in names]
+        # The board takes up to 4096 steps; the editors 200 poses: Motion Studio's copy may be coarser
+        m = tp.process(paths, cutoff, tol, curve, True, 1000, name, max_keys=tp.MAX_STEPS)
         ini = _save_sequence(m)
-        js = folder / f"{m.name}.json"
-        js.write_text(tp.motion_json(m, profiles.active.NAME), encoding="utf-8")
-        keys = sum(len(k) for k in m.keys.values())
         poses = len(m.poses(tp.MIN_MOVE_MS)[0])
+        mj = m if poses <= tp.MAX_POSES else tp.process(paths, cutoff, tol, curve, True, 1000, name)
+        js = folder / f"{m.name}.json"
+        js.write_text(tp.motion_json(mj, profiles.active.NAME), encoding="utf-8")
+        keys = sum(len(k) for k in m.keys.values())
         out = (f"{m.name}: {m.duration_ms / 1000:.1f} s, {', '.join(f'J{j}' for j in m.joints)}; {keys} keys "
                f"({poses} poses, {m.step_count()} steps), within {m.max_err:.2f} deg of the take(s). "
-               f"Saved [sequence.{m.name}] in {ini} and {js.name}.")
+               f"Saved [sequence.{m.name}] in {ini}")
         if m.limited:
-            out += f"  Note: {m.limited}."
+            out += f" (note: {m.limited})"
+        if mj is m:
+            out += f" and {js.name}."
+        else:
+            out += (f". {js.name} for Motion Studio has its {tp.MAX_POSES} poses at most, so it is coarser: "
+                    f"within {mj.max_err:.2f} deg. Upload uses the full one; Import JSON would replace it.")
         return out
     _job("process", run)
 
@@ -362,6 +394,21 @@ def _on_play_seq(*_a) -> None:
 
 
 # --------------------------------------------------------------------------- refresh
+def _show_takes() -> None:
+    """The Sequence row's take list (newest first). A take just downloaded is picked there and in
+    the Takes row; otherwise the pick stays, or the newest when it's gone."""
+    names = [p.name for p in takes.list_takes(takes.takes_dir())]
+    dpg.configure_item("bp_take", items=names)
+    pick, S.take_pick = S.take_pick, ""
+    if pick in names:
+        dpg.set_value("bp_take", pick)
+        if dpg.does_item_exist("jt_take") and dpg.get_value("jt_take") != pick:
+            dpg.set_value("jt_take", pick)
+            S.on_pick()
+    elif dpg.get_value("bp_take") not in names:
+        dpg.set_value("bp_take", names[0] if names else "")
+
+
 def _poll() -> None:
     try:
         st = S.link.board_takes()
@@ -387,8 +434,9 @@ def _auto_list(st) -> None:
     files = (st.rec_file, st.log_file)
     if files == S.files_seen or S.busy or _torque_on():
         return
+    new_take = st.rec_file if S.files_seen is None or st.rec_file != S.files_seen[0] else ""
     S.files_seen = files
-    _on_list()
+    _on_list(pick=new_take)                       # a take the board just wrote: picked in the Card list
 
 
 def update(connected: bool) -> None:
@@ -417,8 +465,15 @@ def update(connected: bool) -> None:
         S.card_new = False
         labels = list(S.card)
         dpg.configure_item("bp_card", items=labels)
-        if dpg.get_value("bp_card") not in labels:
+        want = next((lab for lab, n in S.card.items() if S.card_pick and n == S.card_pick), "")
+        S.card_pick = ""
+        if want:
+            dpg.set_value("bp_card", want)
+        elif dpg.get_value("bp_card") not in labels:
             dpg.set_value("bp_card", labels[0] if labels else "")
+    if S.takes_dirty:
+        S.takes_dirty = False
+        _show_takes()
     if S.seqs_dirty:
         S.seqs_dirty = False
         names = _SEQ_HEAD.findall(_read_local_ini())

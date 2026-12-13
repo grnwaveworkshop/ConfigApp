@@ -82,7 +82,7 @@ def init(link: JointLink, bridge_text: Callable[[], str] | None = None) -> None:
     S.link = link
     S.recorder = takes.TakeRecorder(link)
     S.player = takes.TakePlayer(link)
-    board_panel.init(link, _mark_takes_dirty)
+    board_panel.init(link, _mark_takes_dirty, _on_take_pick)
     if bridge_text:
         S.bridge_text = bridge_text
 
@@ -463,6 +463,7 @@ def _update_takes(snap: dict) -> None:
         _bg(_record_stop)
     if S.takes_dirty:
         S.takes_dirty = False
+        board_panel.mark_takes_dirty()                 # the Sequence row's list too
         names = [p.name for p in takes.list_takes(takes.takes_dir())]
         if names != S.takes_shown:
             S.takes_shown = names

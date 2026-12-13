@@ -112,7 +112,10 @@ class BoardPanelTest(unittest.TestCase):
         self.done()
         self.assertFalse((takes.takes_dir() / "board_REC_001_2.csv").exists())
 
-        dpg.set_value("jt_take", local.name)
+        self.assertIn("Picked for Process", bp.S.msg)
+        self.assertEqual(dpg.get_value("bp_take"), local.name)    # picked by itself in both rows
+        self.assertEqual(dpg.get_value("jt_take"), local.name)
+        self.assertEqual(dpg.get_value("bp_mix"), bp._MIX_NONE)
         bp._on_add()
         bp._on_add()                                       # joined twice
         self.assertEqual(dpg.get_value("bp_mix"), "board_REC_001.csv + board_REC_001.csv")
@@ -183,7 +186,7 @@ class BoardPanelTest(unittest.TestCase):
         bp._on_play_card()
         self.assertIn("Pick a take", self.done())
         bp._on_process()
-        self.assertIn("Pick a take", self.done())
+        self.assertIn("No take to process", self.done())
 
 
 if __name__ == "__main__":

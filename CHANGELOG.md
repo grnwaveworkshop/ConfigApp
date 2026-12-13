@@ -10,6 +10,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-13
+
+Trevor: a take downloaded from the card wasn't picked for Process, and Add picked couldn't reach it.
+
+### Changed
+- **Joints tab, Board rows: the Sequence row has its own take list** (`bp_take`, takes/<robot>,
+  newest first) next to **Add** (was Add picked, which used the PC takes row's pick, out of
+  sight). Process uses the added takes, else the one shown; the row says so when none are added.
+- **Download picks the take** in the Sequence row and in the PC takes row, and says so ("Picked
+  for Process").
+- **A take the board just wrote is picked in the Card list** when the card is listed by itself,
+  so Download takes the new one (it stayed on the old pick before).
+- **Process no longer stops the board's sequence at 200 poses.** `sequences.ini` gets up to the
+  Sequencer's 4096 steps (`takeproc.process(max_keys=)`); only `NAME.json` for Motion Studio keeps
+  its 200 poses, and the note gives both errors when that copy is coarser. Trevor's board_REC_006
+  (28 s) had stopped at 200 poses, 4.67 deg from the take at a 0.5 deg tolerance.
+- Tests: the downloaded take picked in both rows, the pose cap passed through `process` (202 pass).
+
 ## [0.27.0] - 2026-12-06
 
 ### Added

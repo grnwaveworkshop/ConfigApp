@@ -844,15 +844,18 @@ def prepare(path: Path, cutoff_hz: float = 4.0, cut_still: bool = True) -> Take:
 
 
 def process(paths: list[Path], cutoff_hz: float = 4.0, tol: float = 0.5, curve: str = "pchip",
-            cut_still: bool = True, gap_ms: int = 1000, name: str = "") -> Motion:
+            cut_still: bool = True, gap_ms: int = 1000, name: str = "",
+            max_keys: int = MAX_POSES) -> Motion:
     """Take files -> smoothed -> still ends cut -> simplified -> joined in order. Joined, each
-    take gets a share of the Sequencer's steps (MAX_STEPS) by its length."""
+    take gets a share of the Sequencer's steps (MAX_STEPS) by its length. max_keys caps the poses
+    of each take: the editors' 200 (MAX_POSES) by default; the board alone takes up to its
+    4096 steps (pass MAX_STEPS)."""
     takes = [prepare(p, cutoff_hz, cut_still) for p in paths]
     total = sum(t.times[-1] for t in takes) or 1
     parts = []
     for p, t in zip(paths, takes):
         budget = MAX_STEPS if len(takes) == 1 else max(len(t.joints) + 2, int(MAX_STEPS * t.times[-1] / total) - 6)
-        parts.append(simplify(t, tol, curve, max_steps=budget, name=Path(p).stem))
+        parts.append(simplify(t, tol, curve, max_keys=max_keys, max_steps=budget, name=Path(p).stem))
     m = parts[0] if len(parts) == 1 else concat(parts, gap_ms)
     if name:
         m.name = seq_name(name)
