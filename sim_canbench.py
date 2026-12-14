@@ -72,6 +72,32 @@ _READ_NAMES = re.compile(r"(jointlimits\.ini|sequences\.ini|config\.ini|REC/REC_
 _WRITE_NAMES = re.compile(r"(jointlimits\.ini|sequences\.ini|REC/REC_\d+\.csv)$", re.I)
 
 
+def follow_step(pos: float, vel: float, goal: float, rate: float, vmax: float, amax: float,
+                lo: float, hi: float, h: float) -> tuple[float, float]:
+    """FollowStep.hpp (CanBench 0.9.1): one tick of a joint following a curve -> (vel, pos)."""
+    v = rate + (goal - pos) / FOLLOW_TAU
+    v = max(-vmax, min(vmax, v))
+    if amax > 0 and h > 0:
+        v = vel + max(-amax * h, min(amax * h, v - vel))
+        stop_hi, stop_lo = max(hi, pos), min(lo, pos)
+        if rate == 0.0:
+            if pos <= goal < stop_hi:
+                stop_hi = goal
+            if stop_lo < goal <= pos:
+                stop_lo = goal
+        if v > 0:
+            d = stop_hi - pos
+            vb = math.sqrt(2 * amax * d)
+            vb = d / h if vb * h > d else vb
+            v = min(v, vb)
+        elif v < 0:
+            d = pos - stop_lo
+            vb = math.sqrt(2 * amax * d)
+            vb = d / h if vb * h > d else vb
+            v = max(v, -vb)
+    return v, pos + v * h
+
+
 @dataclass
 class _Param:
     key: str
@@ -386,13 +412,11 @@ class SimCanBench(Transport):
                     J.goal = lo if J.goal >= hi else hi
                     goal = J.sp
                 if J.enabled and J.follow and J.phase == "run":
-                    # Joints.cpp followStep: track the moving goal, its speed fed forward
-                    v = (J.follow_rate if goal == J.goal else 0.0) + (goal - J.sp) / FOLLOW_TAU
-                    v = max(-vmax, min(vmax, v))
-                    if amax > 0:
-                        v = J.spv + max(-amax * h, min(amax * h, v - J.spv))
-                    J.spv = v
-                    J.sp += v * h
+                    # FollowStep.hpp (0.9.1): track the moving goal, its speed fed forward, and brake
+                    # so it can stop at the endpoints and at a goal that stands still
+                    rate = J.follow_rate if goal == J.goal else 0.0
+                    lo, hi = self.limits(k)
+                    J.spv, J.sp = follow_step(J.sp, J.spv, goal, rate, vmax, amax, lo, hi, h)
                     new = J.pos + (J.sp - J.pos) * min(1.0, h / 0.04)
                     J.vel = (new - J.pos) / h
                     J.pos = new

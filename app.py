@@ -52,6 +52,7 @@ import dearpygui.dearpygui as dpg                                        # noqa:
 import events_page                                                      # noqa: E402
 import joints_page                                                      # noqa: E402
 import limits_page                                                      # noqa: E402
+import pad_page                                                         # noqa: E402
 import pages as pages_mod                                                # noqa: E402
 import profiles                                                          # noqa: E402
 import terminal_page                                                     # noqa: E402
@@ -1356,6 +1357,10 @@ def build_layout() -> None:
                 with dpg.child_window(border=False, height=-1):
                     dpg.add_group(tag="actions_group")
 
+            # Your own buttons, each running actions in a row (seq:NAME...): any robot with actions
+            with dpg.tab(label="Pad", tag="tab_pad"):
+                pad_page.build()
+
             with dpg.tab(label="Events"):
                 events_page.build()
 
@@ -1386,6 +1391,24 @@ def build_layout() -> None:
                            callback=lambda: dpg.configure_item("reboot_modal", show=False))
 
 
+def _pad_action(command: str) -> tuple[bool, str]:
+    """The Pad's actions (its own thread): through the joint link on a robot with joints, so a
+    keep-alive pose can't land after a seq:; else straight to the robot."""
+    if LINK.attached:
+        return LINK.action(command)
+    if not link_is_up():
+        return False, "not connected"
+    return bot.run_action(command)
+
+
+def _pad_play_state() -> int | None:
+    """The board's player (<KJR> playState, CanBench 0.7.0+); None when the robot can't say."""
+    if not LINK.attached:
+        return None
+    st = LINK.board_takes()
+    return None if st is None else st.play_state
+
+
 def _bridge_text() -> str:
     if BRIDGE is None:
         return "Web bridge off (start the app with --bridge to drive these joints from the configurator)"
@@ -1413,6 +1436,7 @@ def main(argv: list[str] | None = None) -> int:
     joints_page.init(LINK, bridge_text=_bridge_text)
     limits_page.init(LINK, recorder=lambda: joints_page.S.recorder)   # one take recorder for both tabs
     drive_page.init(LINK)
+    pad_page.init(_pad_action, _pad_play_state)
     if args.bridge:
         from bridge import DEFAULT_PAGE
         from webbridge import WebBridge
@@ -1528,6 +1552,7 @@ def main(argv: list[str] | None = None) -> int:
         events_page.update()
         dpg.configure_item("tab_joints", show=connected and LINK.attached)
         joints_page.update()
+        pad_page.update(connected)
         limits_on = connected and LINK.attached and getattr(profiles.active, "JOINT_LIMITS", False)
         dpg.configure_item("tab_limits", show=limits_on)
         if limits_on:

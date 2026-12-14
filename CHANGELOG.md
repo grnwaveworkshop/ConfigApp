@@ -10,6 +10,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.30.0] - 2026-12-13
+
+### Added
+- **Pad** tab (`pad.py`, `pad_page.py`): your own buttons, each running one or more of the robot's
+  actions in a row (`seq:nod`, `wait 1.5`, `auto:on,4`, `park`...). After `seq:` or `play:` the next
+  action waits for the board's player to finish (`<KJR>`, CanBench 0.7.0+), then the button's gap;
+  a robot without `<KJR>` (Orchestron) waits for the sequence's length from the local
+  `sequences.ini`. Click to run, right-click to edit, move or delete; + Add button opens an editor
+  with the sequences in `sequences.ini` to put in. Stop ends the button and sends `stop`. Kept per
+  robot in `takes/<robot>/pad.json`; a robot with none starts with the lamp configurator's
+  gestures its `sequences.ini` has (Nod yes, Shake no, Curious tilt, Look around, Scan the desk,
+  Wake up) and a "Gesture show" of them in a row.
+- Tests: `tests/test_pad.py` (pad.json, the runner with a fake board and two sequences in a row on
+  the simulated board), `tests/test_pad_page.py` (the tab without a window).
+
+### Changed
+- The simulated board follows a play the way CanBench 0.9.1 does (`sim_canbench.follow_step`, a
+  copy of `FollowStep.hpp`): it brakes so it stops at an endpoint, or at a goal a limit holds back,
+  instead of overshooting. `tests/test_follow_braking.py` checks the firmware test's numbers and a
+  sequence asking for 60° past a 30° endpoint.
+
 ## [0.29.0] - 2026-12-13
 
 AUTO on the board (CanBench 0.9.0): Trevor found Motion Studio's Alive motion stopped when its
