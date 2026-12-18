@@ -10,6 +10,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.31.1] - 2026-12-15
+
+For CanBench 0.9.2, where E-STOP holds the arm instead of dropping it. Works with older firmware
+too. Tested against the simulated board, not yet on Max.
+
+### Changed
+- **E-STOP (Joints tab, bridge pages)** shows what the robot says it did: holding with torque on, or
+  lowering. It says "every joint off" only when that is so. The button has a tooltip.
+- `/api/estop` also returns `holding` (torque is still on).
+- Robot mode 8, E-STOP.
+
+### Fixed
+- After an E-STOP, `JointLink` took every joint as off without asking; it now reads the robot's answer.
+- While the robot holds an e-stop, targets from a slider, a page or a take are dropped, not kept, so
+  Clear faults can't move the arm to one. A take playing from the PC stops.
+- Reload from SD waits for CanBench to let the joints go softly (up to 14 s; it used to give up
+  after 1.5 s), and says so if the robot didn't reload.
+- A refused setting shows the robot's reason when it gives one.
+- A held Esc key on the bridge's test page sends one E-STOP, not a stream of them.
+
+## [0.31.0] - 2026-12-15
+
+### Added
+- **Save pose as preset** on the Pad tab: reads every joint's angle now (live telemetry, under 1 s
+  old) and saves it as a one-pose sequence, `[sequence.pose_NAME]`, in `takes/<robot>/sequences.ini`
+  (the other sequences stay), with a button that plays `seq:pose_NAME`. The board moves to a
+  sequence's first pose at `play.leadSpeed` and holds, so a preset is "go there and stay"; it plays
+  with no PC too. The `pose_` prefix keeps a preset from replacing a gesture; saving a name again
+  replaces that preset and adds no second button. CanBench writes its card only with every joint
+  off, so `sequences.ini` is uploaded at once when torque is off, else by itself at the next park
+  (a refused upload waits 5 s, then tries again once torque is off).
+- `pad.preset_name`, `pose_from_snapshot`, `preset_section`, `add_preset_button`; tests in
+  `tests/test_pad.py` and `tests/test_pad_page.py` (saved with torque on, uploaded at the park,
+  played back on the simulated board).
+
 ## [0.30.0] - 2026-12-13
 
 ### Added

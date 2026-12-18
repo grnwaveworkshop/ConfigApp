@@ -25,7 +25,7 @@ import takeproc
 import takes
 from transport import Transport
 
-FW_INT = 900            # 0.9.0: AUTO (auto:on/off, <KJA>); 0.7.3: a board play leaves out joints with torque off
+FW_INT = 902            # 0.9.2: E-STOP holds, <KL> lets go softly, motor settings locked; 0.9.0: AUTO (auto:on/off, <KJA>); 0.7.3: a board play leaves out joints with torque off
 JOINTS = 6
 
 
@@ -50,6 +50,8 @@ PARK_STALL_S = 1.0      # as Joints.cpp kParkStallMs
 PARK_SETTLE_S = 0.3     # as Joints.cpp kParkSettleMs, kStillDegS, kStillMaxMs
 STILL_DEG_S = 3.0
 STILL_MAX_S = 2.0
+ESTOP_REPRESS_S = 1.0   # EStopLatch.hpp kRepressMs
+MOTOR_KEYS = ("enabled", "protocol", "model", "bus", "canId")     # Joints::IsMotorSettingLocked
 _NAME_DESC = "Joint name: 0-15 letters, digits, - _ . (no spaces), shown beside J1..J6; empty = none"
 _PHASE_NOTES = {"park_move": "parking: going home", "park_settle": "parking: settling at home",
                 "release": "releasing: stiffness fading", "release_still": "releasing: waiting until still"}
@@ -200,6 +202,9 @@ class SimCanBench(Transport):
         self._play_msg = ""                    # Playback::LastMessage(), <KJR>'s last field
         self._auto: dict | None = None     # Auto.cpp: state, style, rest pose, fade (motion: smooth noise)
         self._auto_msg = ""                    # Auto::LastMessage(), <KJA>'s last field
+        self._estop = False                # EStopLatch: holding until clear
+        self._estop_t = 0.0                # the last press (monotonic s), 0 = none
+        self._reload = False               # <KL> waiting for the joints to let go
         self.console: list[str] = []       # what the board would print (Serial), for tests
         self.sent: list[str] = []          # every frame body received, for tests
         self.t0 = time.monotonic()
@@ -341,6 +346,8 @@ class SimCanBench(Transport):
             return 3
         if not any(self.j[k].enabled for k in range(1, JOINTS + 1)):
             return 0
+        if self._estop:
+            return 8
         if any(self.j[k].enabled and self.j[k].phase != "run" for k in range(1, JOINTS + 1)):
             return 5
         if self._sweeping:
@@ -360,6 +367,53 @@ class SimCanBench(Transport):
 
     def enabled_mask(self) -> int:
         return sum(1 << (k - 1) for k in range(1, JOINTS + 1) if self.j[k].enabled)
+
+    def _holding(self) -> bool:
+        """Joints::HoldingMask: torque on and not letting go."""
+        return any(self.j[k].enabled and not self.j[k].phase.startswith("release") for k in range(1, JOINTS + 1))
+
+    def _blocked_why(self) -> str:
+        """Joints::BlockedWhy: why no joint may start moving."""
+        if self._estop:
+            return "E-STOP is on: clear it first"
+        return "a fault is latched: clear it first" if any(self.j[k].faulted for k in range(1, JOINTS + 1)) else ""
+
+    def _estop_press(self) -> str:
+        """Joints::EStop + EStopLatch: hold first; a press a second or more after the last lowers."""
+        now = time.monotonic()
+        same = self._estop_t and now - self._estop_t < ESTOP_REPRESS_S
+        self._estop_t = now
+        if not self._holding():
+            return "the joints are already releasing" if self.enabled_mask() else "no joint has torque on"
+        if not self._estop:
+            self._estop = True
+            for k in range(1, JOINTS + 1):             # holdAll
+                J = self.j[k]
+                if not J.enabled or J.phase.startswith("release"):
+                    continue
+                J.phase, J.follow = "run", False
+                amax = float(self._get(k, "maxAcc", 240))
+                lo, hi = self.limits(k)
+                J.goal = max(min(lo, J.sp), min(max(hi, J.sp), J.sp + (J.spv * abs(J.spv) / (2 * amax) if amax > 0 else 0.0)))
+            self._streaming = False
+            self._sweeping = False
+            return "holding with torque on. E-STOP again lowers the joints softly; Clear lets them move"
+        if same:
+            return "already holding. Wait a second and press again to lower the joints softly"
+        self._soft_disable(0x3F)
+        return "lowering: the joints release softly, then torque off"
+
+    def _service_reload(self) -> None:
+        """CommandProtocol_ServiceReload: <KL> answers once every joint has let go."""
+        if not self._reload:
+            return
+        if self._holding():
+            self._reload = False
+            self._reply("KL,0,a joint was enabled again: not reloaded")
+        elif not self.enabled_mask():
+            self._reload = False
+            self.load_limits()
+            self._reply("KL,1")
 
     def _advance(self) -> None:
         """Run the joints' motion limiter and a first-order 'motor' up to now."""
@@ -445,6 +499,7 @@ class SimCanBench(Transport):
         self._rec_tick(now)
         self._log_tick(now)
         if not self.enabled_mask():                # card writes wait for every joint off
+            self._estop = False
             self._rec_write()
             self._log_write()
 
@@ -499,6 +554,7 @@ class SimCanBench(Transport):
             time.sleep(0.005)
             with self._lock:
                 self._advance()
+                self._service_reload()
                 hz = self._tele_hz
                 if hz and time.monotonic() - last >= 1.0 / hz:
                     last = time.monotonic()
@@ -534,13 +590,17 @@ class SimCanBench(Transport):
             p = self.params[i]
             if not p.vmin <= v <= p.vmax:
                 return self._reply(f"KE{i},2")
+            mk = re.match(r"joint\.j(\d)\.(\w+)$", p.key)
+            if mk and mk.group(2) in MOTOR_KEYS and self.j[int(mk.group(1))].enabled and v != p.value:
+                return self._reply(f"KE{i},3,J{mk.group(1)} has torque on: turn it off first")
             p.value = v
             return self._reply(f"KS{i},{v}")
         if c == "W":
             return self._reply("KW,1")
         if c == "L":
-            self.load_limits()
-            return self._reply("KL,1")
+            self._soft_disable(0x3F)
+            self._reload = True
+            return self._service_reload()
         if c == "F":
             err = self._file(b)
             if err:
@@ -714,6 +774,8 @@ class SimCanBench(Transport):
         if sub == "P":
             fields = rest[2:].split(",") if rest.startswith("P,") else []
             took = 0
+            if self._blocked_why():
+                fields = []
             for k, s in enumerate(fields[:JOINTS], start=1):
                 if s.strip() == "" or not self.j[k].enabled or self.j[k].phase != "run" or self.j[k].follow:
                     continue
@@ -734,12 +796,7 @@ class SimCanBench(Transport):
             self._soft_disable(mask)
             return self._reply(f"KJD,{self.enabled_mask()}")
         if sub == "X":
-            for k in range(1, JOINTS + 1):
-                self.j[k].enabled = False
-                self.j[k].phase = "run"
-            self._streaming = False
-            self._sweeping = False
-            return self._reply("KJX,1")
+            return self._reply(f"KJX,1,{self._estop_press()}")
         if sub == "Z":
             k = int(args) if args.isdigit() else 0
             if not 1 <= k <= JOINTS or not self.used(k):
@@ -757,6 +814,8 @@ class SimCanBench(Transport):
         """Joints::Note without a fault: a phase, the coupled limits, else the last fault."""
         if J.enabled and J.phase not in ("run", "park_move"):
             return _PHASE_NOTES[J.phase]
+        if J.enabled and self._estop:
+            return "E-STOP: holding. Clear to move; E-STOP again to lower"
         if J.enabled and J.lim_table:
             if J.lim_table < 0:
                 return "holding: jointlimits.ini has an error"
@@ -789,6 +848,9 @@ class SimCanBench(Transport):
             if self.j[k].faulted:
                 why.append(f"J{k} has a fault: clear it first")
                 continue
+            if self._estop:
+                why.append(f"J{k} stays off: E-STOP is on, clear it first")
+                continue
             if self.limit_set.blocked >> (k - 1) & 1:
                 why.append(f"J{k} is blocked: jointlimits.ini has an error (limits)")
                 continue
@@ -806,13 +868,15 @@ class SimCanBench(Transport):
             self._soft_disable(mask)
             return True, f"enabled mask {self.enabled_mask()}"
         if cmd == "estop":
-            self._joints("X")
-            return True, "every joint disabled"
+            return True, self._estop_press() + "; the wheels stopped"
         if cmd == "clear":
             n = sum(1 for k in range(1, JOINTS + 1) if self.j[k].faulted)
             for k in range(1, JOINTS + 1):
                 self.j[k].faulted = False
-            return True, f"{n} fault(s) cleared"
+            was, self._estop = self._estop, False
+            return True, f"{n} fault(s) cleared" + (", E-STOP off: the joints may move again" if was else "")
+        if re.match(r"(home|park(:\d)?|sweep(:\d+)?)$", cmd) and self._blocked_why():
+            return False, self._blocked_why()
         if cmd == "home":
             took = 0
             for k in range(1, JOINTS + 1):
@@ -1046,8 +1110,8 @@ class SimCanBench(Transport):
             return f"already playing {self._play['name']}: stop it first"
         if self._rec["state"] == 1:
             return "recording: stop the take first"
-        if any(self.j[k].faulted for k in range(1, JOINTS + 1)):
-            return "a fault is latched: clear it first"
+        if self._blocked_why():
+            return self._blocked_why()
         if not self.enabled_mask():
             return "no joint has torque on: tick Torque first"
         return ""
@@ -1122,8 +1186,8 @@ class SimCanBench(Transport):
             msg = f"{name}: none of its joints has torque on ({left_txt}): tick Torque first"
             self._say(msg)
             return False, msg
-        if any(self.j[k].faulted for k in range(1, JOINTS + 1)):
-            msg = f"{name}: a fault is latched: clear it first"
+        if self._blocked_why():
+            msg = f"{name}: {self._blocked_why()}"
             self._say(msg)
             return False, msg
         for k in lanes:
@@ -1254,8 +1318,8 @@ class SimCanBench(Transport):
             return True, f"switching to {self.AUTO_STYLES[style]}"
         if self._play:
             return False, "a take or sequence is playing: stop it first"
-        if any(self.j[k].faulted for k in range(1, JOINTS + 1)):
-            return False, "a fault is latched: clear it first"
+        if self._blocked_why():
+            return False, self._blocked_why()
         ks = [k for k in range(1, JOINTS + 1) if self.j[k].enabled and self.j[k].phase == "run"
               and self._key_ms(f"arm.auto.j{k}Role", 0) != 0]
         if not ks:

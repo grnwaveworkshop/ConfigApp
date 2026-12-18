@@ -450,6 +450,8 @@ class TakePlayer:
             def still_on() -> str:
                 if not link.snapshot()["connected"]:
                     return "the robot disconnected"
+                if link.estopped:
+                    return "E-STOP"
                 on = self._enabled()
                 off = [j for j in cols if j not in on]
                 return ("torque went off on " + ", ".join(f"J{n}" for n in off)) if off else ""

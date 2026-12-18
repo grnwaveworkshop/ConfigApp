@@ -198,7 +198,7 @@ class RecordAndPlayTest(unittest.TestCase):
         self.link.estop()
         self.assertTrue(wait_for(lambda: not player.running, timeout=2.0))
         self.assertEqual(player.status()["state"], "error")
-        self.assertIn("torque went off", player.status()["message"])
+        self.assertIn("E-STOP", player.status()["message"])     # torque stays on (CanBench 0.9.2)
 
 
 if __name__ == "__main__":

@@ -107,8 +107,10 @@ def _bg(fn: Callable[[], str | None]) -> None:
 def _estop() -> str:
     if S.player:
         S.player.stop()
-    warning = S.link.estop()
-    return "E-STOP: every joint off" + (f" - {warning}" if warning else "")
+    said = S.link.estop()
+    if S.link.enabled_mask:         # CanBench 0.9.2+: torque stays on (it says: holding, or lowering)
+        return f"E-STOP: {said or 'torque is still on'}"
+    return "E-STOP: every joint off" + (f" - {said}" if said else "")
 
 
 def build() -> None:
@@ -117,6 +119,8 @@ def build() -> None:
         dpg.add_button(label="Enable all", callback=lambda: _bg(lambda: S.link.enable()))
         dpg.add_button(label="Disable all", callback=lambda: _bg(lambda: (S.link.disable(), "torque off")[1]))
         dpg.add_button(label="E-STOP", tag="jt_estop", width=110, callback=lambda: _bg(_estop))
+        with dpg.tooltip(dpg.last_item()):
+            dpg.add_text(_cfg("ESTOP_HELP"))
         dpg.add_button(label="Clear faults", callback=lambda: _bg(lambda: S.link.action("clear")[1]))
         dpg.add_button(label="Home", callback=lambda: _bg(lambda: S.link.action("home")[1]))
         dpg.add_button(label="Start sweep", tag="jt_sweep_start", callback=_on_sweep_start)

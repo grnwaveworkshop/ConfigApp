@@ -13,8 +13,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import takeproc as tp  # noqa: E402
 from client import RobotClient  # noqa: E402
-from pad import (PadButton, PadRunner, default_pad, load_pad, parse_actions, save_pad,  # noqa: E402
-                 wait_seconds)
+from pad import (PadButton, PadRunner, add_preset_button, default_pad, load_pad, parse_actions,  # noqa: E402
+                 pose_from_snapshot, preset_name, preset_section, save_pad, wait_seconds)
 from sim_canbench import SimCanBench  # noqa: E402
 
 
@@ -160,6 +160,41 @@ class PadSimTest(unittest.TestCase):
         self.assertEqual(states, [0, 0])
         self.assertIn("Play one: done", self.sim.console)
         self.assertIn("Play two: done", self.sim.console)
+
+
+
+class PresetTest(unittest.TestCase):
+    def test_names(self):
+        self.assertEqual(preset_name("Look at desk"), "pose_look_at_desk")
+        self.assertEqual(preset_name("pose_awake"), "pose_awake")           # not pose_pose_
+        self.assertEqual(preset_name("  Wake up! "), "pose_wake_up")        # never a gesture's name
+        with self.assertRaises(ValueError):
+            preset_name("  ")
+
+    def test_section_reads_back_as_one_pose(self):
+        pose = {1: 1.4, 2: -45.1, 3: 65.4, 4: 0.3, 5: 0.9, 6: 0.0}
+        name, sec = preset_section("Awake", pose, {1: "base"})
+        self.assertEqual(name, "pose_awake")
+        m = tp.read_sequences(sec)[name]
+        self.assertEqual(m.joints, [1, 2, 3, 4, 5, 6])
+        self.assertEqual(m.duration_ms, 500)
+        self.assertEqual({j: m.keys[j][0][1] for j in m.joints}, pose)
+        self.assertEqual({j: m.keys[j][-1][1] for j in m.joints}, pose)    # held: no move
+
+    def test_pose_from_snapshot(self):
+        snap = {"connected": True, "telemetryAge": 0.1,
+                "joints": [{"n": 1, "pos": 1.44, "name": "base"}, {"n": 2, "pos": -45.06, "name": ""}]}
+        self.assertEqual(pose_from_snapshot(snap), ({1: 1.4, 2: -45.1}, {1: "base"}))
+        for bad in ({}, {"connected": False}, dict(snap, telemetryAge=None), dict(snap, telemetryAge=3.0),
+                    dict(snap, joints=[{"n": 1, "pos": None}]), dict(snap, joints=[])):
+            with self.assertRaises(ValueError):
+                pose_from_snapshot(bad)
+
+    def test_one_button_per_preset(self):
+        bs = [PadButton("Nod", ["seq:nod"])]
+        self.assertTrue(add_preset_button(bs, "Awake", "pose_awake"))
+        self.assertFalse(add_preset_button(bs, "Awake again", "pose_awake"))
+        self.assertEqual([b.actions for b in bs], [["seq:nod"], ["seq:pose_awake"]])
 
 
 if __name__ == "__main__":

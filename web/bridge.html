@@ -97,8 +97,9 @@ async function poll() {
 $('en').onclick = () => api('/api/enable', {}).then(r => $('msg').textContent = r.msg || '').catch(e => $('msg').textContent = e.message);
 $('dis').onclick = () => api('/api/disable', {}).catch(e => $('msg').textContent = e.message);
 $('home').onclick = () => api('/api/action', { command: 'home' }).then(r => $('msg').textContent = r.msg || '').catch(e => $('msg').textContent = e.message);
-$('stop').onclick = () => api('/api/estop', {}).then(r => $('msg').textContent = r.msg ? 'E-STOP: ' + r.msg : 'E-STOP').catch(e => $('msg').textContent = e.message);
-document.addEventListener('keydown', e => { if (e.key === 'Escape') api('/api/estop', {}); });
+const estop = () => api('/api/estop', {}).then(r => $('msg').textContent = 'E-STOP: ' + (r.msg || (r.holding ? 'torque is still on' : 'every joint off'))).catch(e => $('msg').textContent = 'E-STOP failed: ' + e.message);
+$('stop').onclick = estop;
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && !e.repeat) estop(); });
 poll();
 </script>
 </body>

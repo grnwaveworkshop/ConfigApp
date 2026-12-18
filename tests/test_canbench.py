@@ -67,8 +67,95 @@ class CanBenchClientTest(unittest.TestCase):
         self.assertEqual(self.bot.joint(5).goal, 80.0)
         self.assertTrue(wait_for(lambda: abs(self.bot.joint(1).pos - 10.0) < 0.5, timeout=3.0))
         self.assertEqual(self.bot.joints()[2], 2)          # LIVE: a host is streaming
+
+    def _estop_again(self) -> str:
+        """A separate press: a second or more after the last one."""
+        self.sim._estop_t -= 1.5
+        return self.bot.joint_estop()
+
+    def test_estop_holds_then_lowers(self) -> None:
+        # CanBench 0.9.2: torque off drops the arm, so the first press holds
+        self.bot.joint_enable(0x3F)
+        self.bot.joint_targets([None, 90.0, None, None, None, None])
+        self.assertTrue(wait_for(lambda: self.bot.joint(2).pos > 20.0, timeout=3.0))     # moving
+        self.assertIn("holding", self.bot.joint_estop())
+        self.assertEqual(self.bot.joints()[1:], (0x3F, 8))
+        self.assertIn("E-STOP: holding", self.bot.joint(2).note)
+        time.sleep(0.6)
+        here = self.bot.joint(2).pos
+        self.assertLess(here, 80.0)                       # it stopped on the way
+        # nothing new moves it
+        self.assertEqual(self.bot.joint_targets([None, 90.0, None, None, None, None]), 0)
+        for cmd in ("home", "park", "sweep", "auto:on"):
+            ok, msg = self.bot.run_action(cmd)
+            self.assertFalse(ok, cmd)
+            self.assertIn("E-STOP is on", msg, cmd)
+        time.sleep(0.3)
+        self.assertAlmostEqual(self.bot.joint(2).pos, here, delta=0.3)
+        # hammering the button is one press
+        for _ in range(5):
+            self.assertIn("already holding", self.bot.joint_estop())
+        self.assertEqual(self.bot.joints()[1], 0x3F)
+        # a separate press lowers: the soft release, not off at once
+        self.assertIn("lowering", self._estop_again())
+        self.assertEqual(self.bot.joints()[1], 0x3F)
+        self.assertIn("releasing", self.bot.joint(2).note)
+        self.assertTrue(wait_for(lambda: self.bot.joints()[1] == 0, timeout=5.0))
+        # all off: enable is a fresh start
+        self.assertEqual(self.bot.joint_enable(0x3F), (0x3F, ""))
+        self.assertEqual(self.bot.joints()[2], 1)
+
+    def test_estop_clear_lets_them_move(self) -> None:
+        self.bot.joint_enable(0b11)
         self.bot.joint_estop()
+        on, why = self.bot.joint_enable(0b100)            # one that is off stays off
+        self.assertEqual(on, 0b11)
+        self.assertIn("E-STOP is on", why)
+        ok, msg = self.bot.run_action("clear")
+        self.assertTrue(ok)
+        self.assertIn("E-STOP off", msg)
+        self.assertEqual(self.bot.joints()[1:], (0b11, 1))     # torque never went off
+        self.assertEqual(self.bot.joint_targets([10.0] + [None] * 5), 1)
+
+    def test_estop_with_everything_off(self) -> None:
+        self.assertIn("no joint has torque on", self.bot.joint_estop())
+        self.assertEqual(self.bot.joint_enable(1), (1, ""))    # nothing latched
+
+    def test_reload_lets_go_softly_first(self) -> None:
+        self.bot.set("park.releaseMs", 400)
+        self.bot.joint_enable(0x3F)
+        t0 = time.monotonic()
+        self.bot.reload()                                 # answers once every joint has let go
+        self.assertGreater(time.monotonic() - t0, 0.35)
         self.assertEqual(self.bot.joints()[1], 0)
+        t0 = time.monotonic()
+        self.bot.reload()                                 # nothing on: at once
+        self.assertLess(time.monotonic() - t0, 0.3)
+
+    def test_reload_cancelled_by_an_enable(self) -> None:
+        self.bot.joint_enable(1)
+        with self.sim._lock:
+            self.sim._handle("KL")
+            self.assertTrue(self.sim._reload)
+            self.sim._enable(1)                           # taken back while it lets go
+        got = []
+        real, self.sim._reply = self.sim._reply, got.append
+        self.assertTrue(wait_for(lambda: not self.sim._reload))
+        self.sim._reply = real
+        self.assertTrue(any(g.startswith("KL,0,") for g in got), got)
+        self.assertEqual(self.bot.joints()[1], 1)
+
+    def test_motor_settings_locked_while_on(self) -> None:
+        self.bot.joint_enable(1 << 1)
+        for key in ("enabled", "protocol", "model", "bus", "canId"):
+            p = self.bot.params[f"joint.j2.{key}"]
+            was = self.bot.get(p.key)
+            with self.assertRaisesRegex(ProtocolError, "J2 has torque on"):
+                self.bot.set(p.key, p.vmin if was != p.vmin else p.vmax)
+            self.assertEqual(self.bot.set(p.key, was), was)        # the same value is no change
+        self.assertEqual(self.bot.set("joint.j2.maxVel", 50), 50)  # other settings stay live
+        self.assertEqual(self.bot.set("joint.j3.canId", 9), 9)     # and so does a joint that is off
+        self.assertEqual(self.bot.joints()[1], 1 << 1)
 
     def test_targets_ignored_when_disabled(self) -> None:
         self.assertEqual(self.bot.joint_targets([30.0] * 6), 0)
@@ -369,7 +456,16 @@ class JointLinkAndBridgeTest(unittest.TestCase):
         self.assertTrue(wait_for(lambda: abs(self.bot.joint(1).goal - 5.0) < 0.05))
         code, r, _ = self._req("/api/estop", {})
         self.assertEqual(code, 200)
-        self.assertEqual(self.bot.joints()[1], 0)
+        self.assertTrue(r["holding"])                     # CanBench 0.9.2: torque stays on
+        self.assertIn("holding", r["msg"])
+        self.assertEqual(self.bot.joints()[1], 63)
+        # targets sent meanwhile are dropped: Clear must not move the arm to them
+        here = self.bot.joint(1).goal
+        self._req("/api/targets", {"deg": [60, None, None, None, None, None]})
+        time.sleep(0.3)
+        self._req("/api/action", {"command": "clear"})
+        time.sleep(0.5)
+        self.assertAlmostEqual(self.bot.joint(1).goal, here, delta=0.1)
 
     def test_bridge_refuses_other_origins(self) -> None:
         self.link.enable(0x3F)
@@ -470,6 +566,7 @@ class JointLinkAndBridgeTest(unittest.TestCase):
         self.assertTrue(wait_for(lambda: self.bot.joints()[1] == 0, timeout=5.0))
         code, r, _ = self._req("/api/estop", {})
         self.assertEqual(code, 200)
+        self.assertFalse(r["holding"])                    # nothing had torque on
 
 
 class SimIniTest(unittest.TestCase):

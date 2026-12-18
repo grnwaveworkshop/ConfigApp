@@ -1409,6 +1409,25 @@ def _pad_play_state() -> int | None:
     return None if st is None else st.play_state
 
 
+def _pad_snapshot() -> dict:
+    """The joints' angles now, for Save pose as preset; {} on a robot without joints."""
+    return LINK.snapshot() if LINK.attached else {}
+
+
+def _pad_write_card(name: str, data: bytes) -> None:
+    LINK.write_card(name, data)
+
+
+def _pad_torque_on() -> bool:
+    """A joint holds (the card can't be written): the link's mask, or a joint the telemetry shows on.
+    True without a joint link, so the Pad never uploads to a robot it can't see."""
+    if not LINK.attached:
+        return True
+    if LINK.enabled_mask:
+        return True
+    return any(j.get("enabled") for j in LINK.snapshot().get("joints", []))
+
+
 def _bridge_text() -> str:
     if BRIDGE is None:
         return "Web bridge off (start the app with --bridge to drive these joints from the configurator)"
@@ -1436,7 +1455,7 @@ def main(argv: list[str] | None = None) -> int:
     joints_page.init(LINK, bridge_text=_bridge_text)
     limits_page.init(LINK, recorder=lambda: joints_page.S.recorder)   # one take recorder for both tabs
     drive_page.init(LINK)
-    pad_page.init(_pad_action, _pad_play_state)
+    pad_page.init(_pad_action, _pad_play_state, _pad_snapshot, _pad_write_card, _pad_torque_on)
     if args.bridge:
         from bridge import DEFAULT_PAGE
         from webbridge import WebBridge

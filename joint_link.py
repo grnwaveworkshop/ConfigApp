@@ -32,8 +32,10 @@ from protocol import ProtocolError
 TARGET_HZ = 25              # most target frames per second (the robot's limiter smooths between)
 KEEPALIVE_S = 0.2           # resend the last pose this often while enabled (robot host timeout 0.5 s)
 TABLE_REFRESH_S = 2.0
+MODE_ESTOP = "e-stop"       # CanBench 0.9.2+: holding with torque on until Clear faults
 STATES = {0: "off", 1: "no reply", 2: "ready", 3: "enabled", 4: "fault", 5: "bad config"}
-MODES = {0: "idle", 1: "enabled", 2: "live", 3: "fault", 4: "sweep", 5: "park", 6: "play", 7: "auto"}   # CanBench's; others: the profile's
+MODES = {0: "idle", 1: "enabled", 2: "live", 3: "fault", 4: "sweep", 5: "park", 6: "play", 7: "auto",
+         8: "e-stop"}   # CanBench's; others: the profile's
 
 
 def _setting(bot: RobotClient | None, key: str | None) -> float | None:
@@ -104,6 +106,12 @@ class JointLink:
         Telemetry can lag it by a frame right after an enable."""
         with self._lock:
             return self._mask
+
+    @property
+    def estopped(self) -> bool:
+        """The robot holds an e-stop with torque on (CanBench 0.9.2+) and takes no targets until Clear."""
+        with self._lock:
+            return self._modes.get(self._mode) == MODE_ESTOP
 
     def detach(self) -> None:
         with self._lock:
@@ -188,6 +196,10 @@ class JointLink:
         with self._lock:
             if self._bot is None:
                 return
+            if self.estopped:           # the robot refuses them; kept here, they would move it at Clear
+                self._pending = None
+                self._last_pose = None
+                return
             if self._pending is None:
                 self._pending = list(degrees)
             else:   # merge: a joint not mentioned now keeps its still-unsent value
@@ -224,7 +236,9 @@ class JointLink:
         self._table_t = 0.0
 
     def estop(self) -> str:
-        """Every joint off at once. Returns the robot's warning, if any (RX-80B: its RC mode switch)."""
+        """E-stop. CanBench 0.9.2+ holds with torque on, then lowers on a later press; other robots turn
+        every joint off. Returns what the robot says (RobotClient.joint_estop); enabled_mask then says
+        which joints still have torque."""
         with self._lock:            # never waits for the send lock: e-stop goes out at once
             self._pending = None
             self._last_pose = None
@@ -232,8 +246,11 @@ class JointLink:
         warning = ""
         if bot is not None:
             warning = bot.joint_estop()
+            head = bot.joints()
             with self._lock:
-                self._mask = 0
+                self._pending = None        # one sent between the two locks
+                self._last_pose = None
+                self._mask, self._mode = (head[1], head[2]) if head else (0, self._mode)
         self._table_t = 0.0
         return warning
 

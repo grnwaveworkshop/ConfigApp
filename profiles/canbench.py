@@ -36,7 +36,7 @@ TELEMETRY_GROUPS: list[tuple[str, int, list[str]]] = [
 TELEMETRY_MASK_IMPLEMENTED = 0x3FF
 
 MODE_NAMES: dict[int, str] = {0: "IDLE", 1: "ENABLED", 2: "LIVE", 3: "FAULT", 4: "SWEEP", 5: "PARK", 6: "PLAY",
-                              7: "AUTO"}
+                              7: "AUTO", 8: "E-STOP"}
 
 # Joint states (Joints::State), for the Joints tab
 JOINT_STATES: dict[int, tuple[str, tuple[int, int, int]]] = {
@@ -109,11 +109,18 @@ JOINT_BUTTONS: list[tuple[str, str, str]] = [
 ]
 JOINT_NAMES = True              # <KJN>: names (joint.jN.name, set on the Config tab, page 'joint')
 JOINT_LIMITS = True             # the Limits tab: coupled limits, jointlimits.ini (<KJL>, <KF...>; 0.6.0+)
+ESTOP_HELP = ("First press: every joint brakes and holds with torque on, and nothing new moves them.\n"
+              "Press again a second or more later: they let go softly, then torque goes off.\n"
+              "Quick repeated presses count as one, so hammering it never lowers the arm.\n"
+              "Clear faults ends it: the joints may move again.\n"
+              "(Firmware before CanBench 0.9.2: every joint off at once.)")
 JOINT_HELP = ("Sliders move enabled joints only (the robot clamps to the endpoints and limits speed). "
               "Speed = the joint's speed limit (joint.jN.maxVel); acceleration, endpoints, gains, ids and names "
               "are on the Config tab, page 'joint'. Set zero = this angle becomes 0 deg (nothing moves). "
               "Save to SD keeps both. Go to Home / 0 = an enabled joint moves to its home or to 0 deg at its "
               "speed limit. "
-              "Disable lets go softly (park.releaseMs); E-STOP drops at once. "
+              "Disable lets go softly (park.releaseMs). E-STOP brakes and holds with torque on; pressed again a "
+              "second later it lets go softly; Clear faults lets the joints move again (CanBench 0.9.2+; before "
+              "that it dropped every joint at once). "
               "After a fault that joint's torque is off and the others hold (CanBench 0.7.2+): Clear faults, "
               "then tick its Torque again.")

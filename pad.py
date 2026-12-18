@@ -11,6 +11,12 @@ The other way to chain sequences needs no PC: a sequence of sequences in sequenc
 Sequencer's clips (`s1 = 0 seq nod`, `s2 = 6000 seq shake`), played with one seq:.
 
 Buttons are kept per robot in takes/<robot>/pad.json, next to sequences.ini.
+
+Presets (0.31.0): Save pose as preset reads the joints' angles now and writes them as a one-pose
+sequence, [sequence.pose_NAME], into the local sequences.ini, with a button that plays it. The
+board moves to a sequence's first pose at play.leadSpeed, so playing it goes to the pose and holds
+there; it works with no PC too (seq:pose_NAME from events, RC or AUTO). The card is written only
+with every joint off (CanBench), so the page uploads sequences.ini at the next park.
 """
 from __future__ import annotations
 
@@ -21,6 +27,8 @@ import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+
+import takeproc as tp
 
 PAD_FILE = "pad.json"
 PAD_FORMAT = "droid-config-pad"
@@ -96,6 +104,63 @@ def default_pad(sequence_names: list[str]) -> list[PadButton]:
     if len(show) >= 2:
         out.append(PadButton("Gesture show", show, 800))
     return out
+
+
+# --------------------------------------------------------------------------- presets
+PRESET_PREFIX = "pose_"
+PRESET_HOLD_MS = 500        # one still step after the start pose, so the sequence has a length
+FRESH_S = 1.0               # telemetry older than this is not "now"
+
+
+def preset_name(label: str) -> str:
+    """'Look at desk' -> pose_look_at_desk (a [sequence.NAME] name; the prefix keeps presets apart
+    from gestures, so a preset can't overwrite wake_up)."""
+    word = re.sub(r"[^a-z0-9_-]+", "_", label.strip().lower()).strip("_")
+    if not word:
+        raise ValueError("Give the preset a name")
+    if word.startswith(PRESET_PREFIX):
+        word = word[len(PRESET_PREFIX):] or word
+    return tp.seq_name(PRESET_PREFIX + word)
+
+
+def pose_from_snapshot(snap: dict) -> tuple[dict[int, float], dict[int, str]]:
+    """(angle of every joint, joint names) from JointLink.snapshot(); ValueError when the robot
+    isn't sending live angles."""
+    if not snap or not snap.get("connected"):
+        raise ValueError("Not connected")
+    age = snap.get("telemetryAge")
+    if age is None or age > FRESH_S:
+        raise ValueError("No live joint angles (telemetry off or stale): connect and wait a second")
+    pose, names = {}, {}
+    for j in snap.get("joints", []):
+        if j.get("pos") is None or j.get("pos") != j.get("pos"):
+            raise ValueError(f"J{j.get('n')} has no angle")
+        pose[int(j["n"])] = round(float(j["pos"]), 1)
+        if j.get("name"):
+            names[int(j["n"])] = str(j["name"])
+    if not pose:
+        raise ValueError("The robot has no joints")
+    return pose, names
+
+
+def preset_section(label: str, pose: dict[int, float], names: dict[int, str] | None = None,
+                   source: str = "") -> tuple[str, str]:
+    """(sequence name, its [sequence.pose_NAME] section): every joint at its angle, then held."""
+    name = preset_name(label)
+    keys = {j: [(0, v), (PRESET_HOLD_MS, v)] for j, v in sorted(pose.items())}
+    src = [source or "a pose saved on the Pad",
+           "pose: " + ", ".join(f"J{j} {v:.1f}" for j, v in sorted(pose.items()))]
+    m = tp.Motion(sorted(pose), keys, "pchip", name, "hold", dict(names or {}), src)
+    return name, tp.sequence_ini(m)
+
+
+def add_preset_button(buttons: list[PadButton], label: str, name: str) -> bool:
+    """A button that plays seq:NAME, unless one already plays exactly that. True = added."""
+    act = f"seq:{name}"
+    if any(b.actions == [act] for b in buttons):
+        return False
+    buttons.append(PadButton(label.strip(), [act]))
+    return True
 
 
 class PadRunner:

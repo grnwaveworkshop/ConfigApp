@@ -8,7 +8,9 @@ A small HTTP server on 127.0.0.1 (never the network) that
         POST /api/targets {"deg": [a,...,f]}  -> goals in joint degrees, null = leave that joint
         POST /api/enable  {"mask": 63}        -> {"ok", "msg"}; no mask = every joint
         POST /api/disable {"mask": 63}        -> no mask = every joint
-        POST /api/estop                       -> {"ok", "msg"}: msg = the robot's warning, if any
+        POST /api/estop                       -> {"ok", "msg", "holding"}: msg = what the robot says;
+                                                holding = torque is still on (CanBench 0.9.2+: the first
+                                                press holds, one a second or more later lowers)
         POST /api/zero    {"joint": 2}
         POST /api/action  {"command": "home"}
         GET  /api/config                     -> {"robot", "fw", "settings": [{key, value, min, max, raw, scale}],
@@ -25,7 +27,7 @@ Other origins: refused (403) unless listed with --allow-origin. A web page you h
 open can otherwise send a "simple" POST to localhost without asking; the Origin check stops that.
 
 Read-only (`read_only=True`, bridge.py --read-only): watch a robot without being able to move it.
-/api/state works; /api/disable and /api/estop work (they only take torque off); targets, enable,
+/api/state works; /api/disable and /api/estop work (they only stop the joints or let them go); targets, enable,
 zero and actions are refused with 403. /api/state's "bridge" block says readOnly, and counts the
 targets and keep-alives sent so far (targetsSent, keepalivesSent) at targetHz.
 
@@ -48,7 +50,7 @@ from protocol import ProtocolError
 
 DEFAULT_PORT = 8765
 BUILTIN_PAGE = Path(__file__).resolve().parent / "web" / "bridge.html"
-_READ_ONLY_POSTS = ("/api/disable", "/api/estop")   # all a read-only bridge accepts: torque off
+_READ_ONLY_POSTS = ("/api/disable", "/api/estop")   # all a read-only bridge accepts: stop, let go
 CARD_READ = ("sequences.ini", "jointlimits.ini")     # files a page may read from the card
 CARD_WRITE = ("sequences.ini",)                       # ... and write (jointlimits.ini stays with the Limits tab)
 CARD_MAX = 160 * 1024                                 # the board takes 128 KB of sequences.ini; JSON adds escapes
@@ -215,8 +217,8 @@ class _Handler(BaseHTTPRequestHandler):
                 link.disable(int(body["mask"]) if "mask" in body else None)
                 return self._json(HTTPStatus.OK, {"ok": True})
             if path == "/api/estop":
-                warning = link.estop()
-                return self._json(HTTPStatus.OK, {"ok": True, "msg": warning})
+                said = link.estop()
+                return self._json(HTTPStatus.OK, {"ok": True, "msg": said, "holding": link.enabled_mask != 0})
             if path == "/api/zero":
                 z = link.zero(int(body.get("joint", 0)))
                 return self._json(HTTPStatus.OK, {"ok": True, "zero": z})

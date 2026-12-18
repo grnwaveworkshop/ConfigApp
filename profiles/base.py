@@ -29,4 +29,5 @@ JOINT_TORQUE = False                            # telemetry t#/c#: the N.m / C c
 JOINT_ZERO = False                              # <KJZ>: the Zero column
 JOINT_POLL_KEY: str | None = None               # setting takes.py raises while recording (poll rate)
 JOINT_BUTTONS: list[tuple[str, str, str]] = []  # (label, action, tooltip): more buttons above the table
+ESTOP_HELP = "Every joint's torque goes off at once."
 JOINT_HELP = "Sliders move enabled joints only (the robot clamps them to its endpoints)."

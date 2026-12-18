@@ -7,6 +7,11 @@ sends `stop` (the board's player holds where it is). Buttons are saved per robot
 takes/<robot>/pad.json as they change; a robot with none yet starts with the lamp configurator's
 gestures that its sequences.ini has.
 
+Save pose as preset (0.31.0) reads every joint's angle now and saves it as [sequence.pose_NAME]
+in the local sequences.ini, with a button for it (pad.preset_section). The board writes its card
+only with every joint off, so sequences.ini goes up at once when torque is off, else by itself at
+the next park (torque off on every joint).
+
 Robot calls run on the runner's thread (pad.PadRunner) or a short-lived one, never on the render
 loop.
 """
@@ -14,6 +19,7 @@ from __future__ import annotations
 
 import re
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -21,7 +27,8 @@ import dearpygui.dearpygui as dpg
 
 import takeproc as tp
 import takes
-from pad import PAD_FILE, PadButton, PadRunner, default_pad, load_pad, parse_actions, save_pad
+from pad import (PAD_FILE, PadButton, PadRunner, add_preset_button, default_pad, load_pad, parse_actions,
+                 pose_from_snapshot, preset_section, save_pad)
 
 PER_ROW = 4
 _SEQ_HEAD = re.compile(r"^\s*\[\s*sequence\.([^\]\s]+)\s*\]", re.I | re.M)
@@ -41,14 +48,26 @@ class _S:
     shown_running = ""
     durations: dict[str, float] = {}
     seq_names: list[str] = []
+    get_snapshot: Callable[[], dict] | None = None      # JointLink.snapshot: the angles for a preset
+    write_card: Callable[[str, bytes], None] | None = None
+    torque_on: Callable[[], bool] = staticmethod(lambda: False)
+    upload_pending = False          # a preset saved while a joint held: upload at the next park
+    uploading = False
+    retry_at = 0.0                  # after a refused upload: not before this (time.monotonic)
 
 
 S = _S()
 
 
-def init(do_action: Callable[[str], tuple[bool, str]], play_state: Callable[[], int | None]) -> None:
+def init(do_action: Callable[[str], tuple[bool, str]], play_state: Callable[[], int | None],
+         get_snapshot: Callable[[], dict] | None = None, write_card: Callable[[str, bytes], None] | None = None,
+         torque_on: Callable[[], bool] | None = None) -> None:
     S.do_action = do_action
     S.play_state = play_state
+    S.get_snapshot = get_snapshot
+    S.write_card = write_card
+    S.torque_on = torque_on or (lambda: False)
+    S.upload_pending = False
     S.runner = PadRunner(lambda c: S.do_action(c), lambda: S.play_state(), lambda n: S.durations.get(n))
 
 
@@ -185,6 +204,75 @@ def _ed_cancel() -> None:
     dpg.configure_item("pad_editor", show=False)
 
 
+# --------------------------------------------------------------------------- presets
+def _ini_path() -> Path:
+    return (S.folder or takes.takes_dir()) / "sequences.ini"
+
+
+def _preset_open() -> None:
+    if S.get_snapshot is None:
+        _note("Presets need a robot with joints (CanBench)")
+        return
+    dpg.set_value("pad_pre_name", "")
+    dpg.configure_item("pad_preset", show=True)
+
+
+def _preset_save() -> None:
+    label = (dpg.get_value("pad_pre_name") or "").strip()
+    try:
+        pose, names = pose_from_snapshot(S.get_snapshot() if S.get_snapshot else {})
+        folder = S.folder or takes.takes_dir()
+        when = time.strftime("%Y-%m-%d %H:%M")
+        name, section = preset_section(label, pose, names, f"a pose saved on the Pad from {folder.name}, {when}")
+        p = _ini_path()
+        old = p.read_text(encoding="utf-8") if p.is_file() else ""
+        replaced = bool(re.search(rf"^\s*\[\s*sequence\.{re.escape(name)}\s*\]", old, re.I | re.M))
+        text = tp.put_sequence(old, section)
+        if len(text.encode("utf-8")) > tp.MAX_INI_BYTES:
+            raise ValueError(f"sequences.ini would be over the board's {tp.MAX_INI_BYTES // 1024} KB")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+    except (OSError, ValueError) as e:
+        _note(f"✗ preset: {e}")
+        return
+    added = add_preset_button(S.buttons, label, name)
+    if added:
+        _save()
+    _read_sequences()
+    dpg.configure_item("pad_preset", show=False)
+    S.dirty = True
+    what = f"{'Replaced' if replaced else 'Saved'} [sequence.{name}] in {p.name}" + (", with a button" if added else "")
+    pose_txt = ", ".join(f"J{j} {v:.1f}" for j, v in sorted(pose.items()))
+    if S.write_card is None:
+        _note(f"{what} ({pose_txt}). Upload sequences.ini to play it on the board.")
+        return
+    S.upload_pending = True
+    if S.torque_on():
+        _note(f"{what} ({pose_txt}). It goes onto the card at the next park (torque off on every joint); "
+              f"until then the board plays its old sequences.ini.")
+    else:
+        _note(f"{what} ({pose_txt}). Uploading sequences.ini…")
+
+
+def _upload() -> None:
+    """sequences.ini to the card, on a thread; only with every joint off."""
+    S.uploading = True
+
+    def run() -> None:
+        try:
+            data = _ini_path().read_bytes()
+            S.write_card("sequences.ini", data)
+            S.upload_pending = False
+            n = len(_SEQ_HEAD.findall(data.decode("utf-8", "replace")))
+            _note(f"Uploaded sequences.ini to the card ({n} sequences, {len(data) / 1024:.1f} KB): presets ready")
+        except Exception as e:  # noqa: BLE001 - refused (a joint came on), link down: try at the next park
+            S.retry_at = time.monotonic() + 5.0
+            _note(f"✗ upload sequences.ini: {e}; trying again at the next park")
+        finally:
+            S.uploading = False
+    threading.Thread(target=run, daemon=True).start()
+
+
 # --------------------------------------------------------------------------- layout
 def build() -> None:
     with dpg.theme(tag="pad_theme_on"):
@@ -202,10 +290,21 @@ def build() -> None:
             dpg.add_text("End the button running and send stop: the board's player holds where it is.\n"
                          "E-STOP is on the Joints tab.")
         dpg.add_button(label="+ Add button", callback=lambda: _edit(len(S.buttons)))
+        dpg.add_button(label="Save pose as preset", callback=lambda: _preset_open())
+        with dpg.tooltip(dpg.last_item()):
+            dpg.add_text("Save where every joint is now as a preset: a one-pose sequence (pose_NAME) and a button.\n"
+                         "Playing it moves there at play.leadSpeed and holds. Torque can stay on: the card\n"
+                         "gets the new sequences.ini at the next park.")
         dpg.add_button(label="Reload", callback=lambda: _load(S.folder or takes.takes_dir()))
         with dpg.tooltip(dpg.last_item()):
             dpg.add_text("Read pad.json and sequences.ini again (after editing them by hand)")
         dpg.add_text("", tag="pad_status", color=(150, 220, 150))
+    with dpg.group(tag="pad_preset", horizontal=True, show=False):
+        dpg.add_text("Preset name")
+        dpg.add_input_text(tag="pad_pre_name", width=220, hint="neutral awake", on_enter=True,
+                           callback=lambda: _preset_save())
+        dpg.add_button(label="Save pose", callback=lambda: _preset_save())
+        dpg.add_button(label="Cancel", callback=lambda: dpg.configure_item("pad_preset", show=False))
     dpg.add_text("", tag="pad_note", color=(200, 200, 140), wrap=900)
     dpg.add_separator()
     dpg.add_group(tag="pad_grid")
@@ -267,6 +366,9 @@ def update(connected: bool) -> None:
     if S.dirty:
         S.dirty = False
         _build_grid()
+    if (S.upload_pending and not S.uploading and connected and S.write_card is not None
+            and time.monotonic() >= S.retry_at and not S.torque_on()):
+        _upload()
     if S.note_new:
         S.note_new = False
         dpg.set_value("pad_note", S.note)
