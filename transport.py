@@ -1,14 +1,16 @@
-"""Transport abstraction: USB serial and BLE behind one interface.
+"""Transport abstraction: USB serial, BLE and Wi-Fi (TCP) behind one interface.
 
-Both carry the same <K...> command protocol, so the rest of the app is
+All carry the same <K...> command protocol, so the rest of the app is
 transport-agnostic. BLE targets HM-10 class modules (e.g. "DSD TECH") wired to
-a robot UART as a transparent bridge - currently BallBot/T4-IMU.
+a robot UART as a transparent bridge - currently BallBot/T4-IMU. Wi-Fi targets a
+TeensyLink module on the robot's USB port, which serves its USB serial as raw TCP.
 
 A transport delivers received bytes via the callback set with set_on_bytes();
 the callback runs on a background thread.
 """
 from __future__ import annotations
 
+import socket
 import sys
 import threading
 from abc import ABC, abstractmethod
@@ -20,6 +22,9 @@ class TransportError(Exception):
 
 
 class Transport(ABC):
+    # The shortest wait for a reply (protocol.request). A link that can stall asks for more.
+    reply_timeout = 1.5
+
     def __init__(self) -> None:
         self._on_bytes: Callable[[bytes], None] | None = None
         self._on_lost: Callable[[str], None] | None = None
@@ -181,6 +186,111 @@ class SerialTransport(Transport):
         from serial.tools import list_ports
 
         return [(p.device, p.description) for p in list_ports.comports()]
+
+
+# --------------------------------------------------------------------------- #
+# Wi-Fi: a TeensyLink module on the robot's USB port serves the robot's USB serial, raw,
+# on TCP port 2323. It takes one client at a time, and a new one replaces the old.
+# --------------------------------------------------------------------------- #
+TCP_DEFAULT_HOST = "teensylink.local"
+TCP_DEFAULT_PORT = 2323
+
+
+class TcpTransport(Transport):
+    reply_timeout = 4.0      # replies take 10-30 ms, but Wi-Fi can stall for a second or more
+
+    def __init__(self, host: str = TCP_DEFAULT_HOST, port: int = TCP_DEFAULT_PORT) -> None:
+        super().__init__()
+        self.host = host
+        self.port = port
+        self._sock: socket.socket | None = None
+        self._thread: threading.Thread | None = None
+        self._running = False
+
+    @classmethod
+    def parse(cls, text: str) -> "TcpTransport":
+        """"mybot.local", "192.168.1.50" or "host:port"; empty is the default module."""
+        host, _, port = text.strip().partition(":")
+        if port and not (port.isdigit() and 0 < int(port) < 65536):
+            raise ValueError(f"{text}: the port must be a number, e.g. {TCP_DEFAULT_HOST}:{TCP_DEFAULT_PORT}")
+        return cls(host or TCP_DEFAULT_HOST, int(port) if port else TCP_DEFAULT_PORT)
+
+    def open(self) -> None:
+        self._failed = False
+        try:
+            # IPv4 only: asked for any address, Windows waits 3-7 s for an IPv6 one of a .local name
+            addr = socket.getaddrinfo(self.host, self.port, socket.AF_INET, socket.SOCK_STREAM)[0][4]
+        except OSError as e:
+            raise TransportError(f"{self.host} not found on this network (module powered? "
+                                 "same Wi-Fi? try its IP address)") from e
+        try:
+            sock = socket.create_connection(addr, timeout=5.0)
+        except OSError as e:
+            raise TransportError(f"{self.host}:{self.port} does not answer: {e}") from e
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        # A module that lost power never closes the connection: ask after 5 s of silence, and
+        # give up after 3 unanswered tries, 2 s apart
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for name, value in (("TCP_KEEPIDLE", 5), ("TCP_KEEPINTVL", 2), ("TCP_KEEPCNT", 3)):
+            if hasattr(socket, name):
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, name), value)
+                except OSError:
+                    pass
+        self._sock = sock
+        self._opened()
+        self._running = True
+        self._thread = threading.Thread(target=self._read_loop, args=(sock,), daemon=True)
+        self._thread.start()
+
+    def _read_loop(self, sock: socket.socket) -> None:
+        while self._running:
+            try:
+                data = sock.recv(4096)
+            except TimeoutError:         # nothing to read for 5 s: normal on a quiet robot
+                continue
+            except OSError as e:
+                if self._running:
+                    self._fail(f"Wi-Fi link lost: {e}")
+                return
+            if not data:
+                if self._running:
+                    self._fail("the module closed the link (another program connected, or it restarted)")
+                return
+            self._emit(data)
+
+    def write(self, data: bytes) -> None:
+        if self._failed:
+            raise TransportError("Wi-Fi link is down")
+        if self._sock is None:
+            raise TransportError("Wi-Fi not connected")
+        try:
+            self._sock.sendall(data)
+        except OSError as e:
+            self._fail(f"Wi-Fi write failed: {e}")
+            raise TransportError(f"Wi-Fi write failed: {e}") from e
+
+    def close(self) -> None:
+        """Idempotent and never raises."""
+        self._running = False
+        sock, self._sock = self._sock, None
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)      # wakes the reader
+            except OSError:
+                pass
+            sock.close()
+        if self._thread is not None:
+            if self._thread is not threading.current_thread():
+                self._thread.join(timeout=1.0)
+            self._thread = None
+
+    @property
+    def is_open(self) -> bool:
+        return (not self._failed) and self._sock is not None
+
+    def describe(self) -> str:
+        return f"Wi-Fi {self.host}" + (f":{self.port}" if self.port != TCP_DEFAULT_PORT else "")
 
 
 # --------------------------------------------------------------------------- #

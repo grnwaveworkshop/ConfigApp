@@ -469,7 +469,12 @@ class RobotClient:
             try:
                 info = self.describe(i)
             except ProtocolError:
-                continue
+                if not self.is_open:
+                    raise                # the link died: not a short list of settings
+                try:
+                    info = self.describe(i)    # a reply lost or late: once more
+                except ProtocolError:
+                    continue
             params[info.key] = info
             by_id[i] = info
         self.params = params

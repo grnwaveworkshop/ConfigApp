@@ -2,7 +2,7 @@
 
 One config + telemetry app for an entire robot family — **RX-80B**, **Orchestron**, **T4-IMU** and **CanBench** — instead of near-identical copies of the same tool.
 
-Connect over USB **or Bluetooth LE**, and the app automatically figures out which robot it's talking to, pulls its full parameter list, and gives you a live GUI (or a scriptable CLI) to tune it — no reboot required for most changes.
+Connect over USB, **Bluetooth LE or Wi-Fi**, and the app automatically figures out which robot it's talking to, pulls its full parameter list, and gives you a live GUI (or a scriptable CLI) to tune it — no reboot required for most changes.
 
 ## Why this exists
 
@@ -24,7 +24,7 @@ So there's one app, and a small `profiles/` folder that tells it how to decode t
 - ▶️ **Actions** — robots that list actions (`<KA>`, Orchestron 2.27.2+) get an Actions tab of buttons (recorder, modes, home, stop, sequences) and a box to run any action in the robot's `events.ini` vocabulary. Orchestron also gets a **Record** button in the top bar that shows the take time. Pin any action to the **Dashboard** (right-click it) to keep it next to the live telemetry.
 - 🎛️ **Events** — Orchestron 2.31.0+: edit what the transmitter's switches, sticks and button pad do (`events.ini`) with dropdowns, **Learn** (move the control, it picks the channel), **Test**, the robot's own check of every line, and a live *fired* marker per rule. Works offline on a file too. 0.9.0 adds an **Activities** tab (random sounds, music playlists, sequences picked now and then, AUTO idle motion) and moving rules up and down. 0.12.0 (Orchestron 2.36.0) adds a **Buttons** tab: named buttons on any channel, each with a live *down* light, and **Capture** (hold the transmitter button, press Capture) to take its channel and value; rules use them with click / double / long / release and banks, and `cycle(...)` takes turns between 2 or 3 actions. 0.13.0 (Orchestron 2.37.0) adds the **repeat** gesture (fires again and again while a button is held, like a key's auto-repeat) and `set:KEY+=N` / `set:KEY-=N` (raise or lower a setting by a step, stopping at its range), for volume up / down buttons. 0.14.0 (Orchestron 2.38.0): random sounds and music are independent switches, so chatter can run during non-stop music; rules and activities can test `norandom` / `nomusic` (that one off).
 - 📂 **Text settings with dropdowns** — firmware with text keys (`<KX>`, BallBot 0.7.9+) gets a dropdown of the robot's own choices on the key's page, with what the robot did beside it. BallBot's `ctrl.policy.file` lists the learned policies on its SD card; picking one loads it (disarmed) and **Rescan** looks again after you copy files over.
-- 🔁 **Reboot** — robots whose action list has `reboot` (BallBot 0.7.2+) get a **Reboot** button in the top bar: it asks first, restarts the board (refused while armed) and reconnects by itself, over USB or BLE.
+- 🔁 **Reboot** — robots whose action list has `reboot` (BallBot 0.7.2+) get a **Reboot** button in the top bar: it asks first, restarts the board (refused while armed) and reconnects by itself, over USB, BLE or Wi-Fi.
 - 🦾 **Joints** — robots that answer `<KJ>` get a **Joints** tab: CanBench 0.1.0+ (six CAN joints on the T4CONX6) and RX-80B 2.10.0+ (Bob: head pitch/roll/yaw, three rings, visor, lifter, elbow, wrist). Per joint: a torque switch, a target slider over its endpoints, a speed slider, a Sweep tick box and the measured position; plus Enable all, Disable all, **E-STOP**, Clear faults, Home, Start/Stop sweep and Save to SD. The robot's profile adds the rest: CanBench has CAN id, torque/temperature, **Zero** and Scan buses; Bob has **Calibrate**. Sliders move enabled joints only (the robot clamps them); a disabled joint's slider follows the real joint. **Takes** (0.20.0): Record the joints while you move the arm by hand (torque off), then Play the take back on the joints with torque on, at full or reduced speed. Takes are saved as `takes/<robot>/REC_NNN.csv` in Orchestron's take format. **0.22.0** (CanBench 0.5.0+): joints show their names (`joint.jN.name`, set on the Config tab); **Park** sends the enabled joints home and lets go softly, **Set home here** takes the arm's pose (torque off, posed by hand) as home, and Disable now lets go softly too (E-STOP still drops at once).
 - 🧭 **Limits** (0.23.0, CanBench 0.6.0+) — coupled joint limits: one joint's range depends on another's (the elbow's by the shoulder's). Record the arm hand-guided through its safe poses, Learn, check the band on the map, Send to robot as `jointlimits.ini`. On the robot, moving the lead folds the follower out of its way and the follower stops at the edge.
 - 🎬 **Board takes and sequences** (0.24.0, CanBench 0.7.0+) — the Joints tab's **Board** rows: Record, Play last take and Log on the board itself (no PC timing in the loop; takes and logs are written to its SD card once every joint is off), list and download its card. Then make a sequence from one or more takes (0.28.0: the Sequence row has its own take list, and a downloaded take is picked there by itself): **Smooth** (low-pass, Hz), **Tolerance** (how far the keys' curve may stray), **Curve** (pchip by default), **Process** writes `[sequence.NAME]` into `takes/<robot>/sequences.ini` and `NAME.json` for Motion Studio; edit it there and **Import JSON** back; **Upload sequences.ini** and **Play sequence** (`seq:NAME`) on the board's Sequencer. The same from the command line: `py takeproc.py takes/CanBench/board_REC_003.csv --tol 0.5 --name nod --ini sequences.ini --json nod.json`.
@@ -35,7 +35,7 @@ So there's one app, and a small `profiles/` folder that tells it how to decode t
 - 📟 **Terminal** — start with `py app.py --terminal` for a **Terminal** tab: what the robot prints on its console (boot messages after a Reboot, warnings, errors, `[REMOTE]` lines), which no serial monitor can show while the app holds the port. Follows the newest line; Copy all and Save.
 - ✅ **Real send/confirm feedback** — you see *sending...* the instant you move a slider, and a clear ✓/✗ once the board actually replies. No more wondering if a change "took."
 - ⚠️ **Unsaved-changes banner** — config edits are live/RAM-only until you hit **Save to SD**; a persistent warning reminds you it isn't durable yet.
-- 📶 **USB or BLE** — wired serial, or wireless to an HM-10 class module (BallBot's `bt.*` link). Same protocol, same app; pick BLE in the connect bar or pass `--ble` to the CLI.
+- 📶 **USB, BLE or Wi-Fi** — wired serial, wireless to an HM-10 class module (BallBot's `bt.*` link), or Wi-Fi to a [TeensyLink](https://github.com/grnwaveworkshop/TeensyLink) module on the robot's USB port. Same protocol, same app; pick one in the connect bar, or pass `--ble` or `--wifi` to the CLI.
 - 🖥️ **GUI and CLI** — a full Dear PyGui desktop app for interactive tuning, plus a headless REPL for scripting and quick smoke tests.
 - 🧩 **Extensible** — adding support for another robot is a new ~30-line file in `profiles/`, not a new app.
 
@@ -63,9 +63,13 @@ py cli.py --port COM5
 py cli.py --scan-ble      # list nearby BLE devices
 py cli.py --ble           # connect by name
 py cli.py --ble --address 00:35:FF:20:90:DD
+
+# Wi-Fi (a TeensyLink module on the robot's USB port)
+py cli.py --wifi              # teensylink.local
+py cli.py --wifi 192.168.1.50 # another module, by name or address
 ```
 
-In the GUI: pick a port and hit **Connect** — or tick **BLE**, hit **Scan**, pick the module, then **Connect**. Once connected, the left nav shows every parameter group; the **Dashboard** tab streams live telemetry, the **Actions** tab runs things on the robot, and the **Events** tab edits what the transmitter's controls do (Orchestron).
+In the GUI: pick a port and hit **Connect** — or choose **BLE**, hit **Scan**, pick the module, then **Connect** — or choose **Wi-Fi**, check the module's name (`teensylink.local`), then **Connect**. A TeensyLink module serves one program at a time: connecting here closes a terminal on it, and the other way round. Once connected, the left nav shows every parameter group; the **Dashboard** tab streams live telemetry, the **Actions** tab runs things on the robot, and the **Events** tab edits what the transmitter's controls do (Orchestron).
 
 In the CLI:
 ```

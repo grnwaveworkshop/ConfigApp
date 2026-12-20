@@ -17,7 +17,9 @@ differs: telemetry field layout and scale table per project).
 from __future__ import annotations
 
 import queue
+import re
 import threading
+import time
 from collections.abc import Callable
 
 from framing import FRAME, FrameReader
@@ -35,6 +37,8 @@ _TELEMETRY_TAG = CATEGORY + "T"
 _NOTICE_TAG = CATEGORY + "V,"
 # What the firmware sends after each frame (printf("<...>\r\n"))
 _FRAME_EOL = "\r\n"
+# A reply about one key, by its id: <KN12,...>, <KG12,...>, <KS12,...>, <KD12,...>
+_KEY_REPLY = re.compile(CATEGORY + r"[NGSD]\d+")
 
 
 class ProtocolError(Exception):
@@ -118,7 +122,14 @@ class Protocol:
             raise ProtocolError(str(e)) from e
 
     def request(self, body: str, timeout: float = 1.5) -> str:
-        """Send <body> and return the next non-telemetry reply frame."""
+        """Send <body> and return its reply: the next non-telemetry frame that isn't about
+        another key. A reply that comes after its request gave up (a Wi-Fi stall) would
+        otherwise answer the next request, and one key's id would get another key's name.
+
+        timeout is raised to the transport's reply_timeout."""
+        timeout = max(timeout, self.t.reply_timeout)
+        asked = split_frame(body)[0]
+        about_key = _KEY_REPLY.fullmatch(asked) is not None
         # Fail fast on a known-dead link: without this every queued request
         # still waits out the full timeout, which is what makes the UI feel
         # hung after the cable is pulled.
@@ -131,7 +142,15 @@ class Protocol:
                 self.t.write(f"<{body}>".encode("ascii"))
             except TransportError as e:
                 raise ProtocolError(str(e)) from e
-            try:
-                return self._resp.get(timeout=timeout)
-            except queue.Empty as e:
-                raise ProtocolError(f"no reply to <{body}>") from e
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    frame = self._resp.get(timeout=max(0.0, deadline - time.monotonic()))
+                except queue.Empty as e:
+                    raise ProtocolError(f"no reply to <{body}>") from e
+                tag = split_frame(frame)[0]
+                if tag != asked and _KEY_REPLY.fullmatch(tag):
+                    continue             # the late answer to an earlier request
+                if about_key and tag != asked and not tag.startswith(CATEGORY + "E"):
+                    continue             # likewise, of another kind (<KP>, <KC>)
+                return frame

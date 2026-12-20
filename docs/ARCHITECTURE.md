@@ -10,8 +10,9 @@ per robot, and those live in `profiles/`.
 
 ## Wire protocol
 
-Angle-bracket framed commands over USB serial (115200 baud) or BLE (HM-10 class
-module, transparent UART bridge), category letter
+Angle-bracket framed commands over USB serial (115200 baud), BLE (HM-10 class
+module, transparent UART bridge) or Wi-Fi (a TeensyLink module on the robot's USB port, which
+serves its USB serial as raw TCP on port 2323), category letter
 `'K'` ("keys" - config keys), matching each firmware's `CommandProtocol.hpp`:
 
 ```
@@ -130,8 +131,8 @@ connection via `<KC>` + a `<KN##>` sweep; nothing is hardcoded client-side.
 | File | Responsibility |
 |---|---|
 | `framing.py` | Byte-level `<...>` frame reader, mirrors the firmware's `SerialPacket.hpp`; returns the console text between frames too |
-| `transport.py` | `SerialTransport` (pyserial) and `BleTransport` (bleak, HM-10) behind a `Transport` ABC |
-| `protocol.py` | Request/reply correlation + telemetry routing on top of a transport; everything not `<K...>` to the console handler |
+| `transport.py` | `SerialTransport` (pyserial), `BleTransport` (bleak, HM-10) and `TcpTransport` (Wi-Fi: a TeensyLink module; IPv4 lookup, keepalive, replies up to 4 s late through `reply_timeout`) behind a `Transport` ABC |
+| `protocol.py` | Request/reply correlation + telemetry routing on top of a transport; everything not `<K...>` to the console handler. A `<KN##>` / `<KG##>` / `<KS##>` / `<KD##>` reply about another key than the one asked is a late one and is dropped |
 | `console.py` | `ConsoleLog`: the console text as lines (thread-safe, last 3000), with the app's own link lines |
 | `terminal_page.py` | The Terminal tab (`--terminal`): the log, following the newest line; Clear, Copy all, Save |
 | `client.py` | `RobotClient` - high-level get/set/save/reload/stream API |

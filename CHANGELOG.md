@@ -10,6 +10,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.32.0] - 2026-12-20
+
+Droid Config over Wi-Fi, for a robot with a TeensyLink module on its USB port (BallBot). Tested against
+a stand-in module, not yet on the robot.
+
+### Added
+- **Wi-Fi in the connect bar.** The bar has one list, USB / BLE / Wi-Fi, in place of the BLE tick box.
+  Wi-Fi asks for the module's name or address (`teensylink.local` unless changed) and remembers the last
+  one that connected (`~/.droid_config/wifi.json`). It connects straight to the module's TCP port 2323,
+  so no COM port, driver or bridge program is involved.
+- **`cli.py --wifi [host[:port]]`**, the same from the command line.
+- `TcpTransport` in `transport.py`. Reboot reconnects over it. A module that loses power is noticed in
+  about 11 s, and when another program takes the link (the module serves one at a time), the status line
+  says so.
+
+### Changed
+- Over Wi-Fi a request waits up to 4 s for its reply instead of 1.5 s, because Wi-Fi can stall.
+- **Enter MTP Mode** is hidden over Wi-Fi: the module holds the robot's USB port, so no PC would see the
+  card. Use TeensyLink's `link.py` or its page for files. Exit MTP Mode still shows.
+
+### Fixed
+- A reply that arrives after its request gave up no longer answers the next request. During a key sweep
+  that could pair one key's id with another key's name, so a slider would have set the wrong key.
+- A key that doesn't answer in the sweep is asked once more before it is left out, and a link that dies
+  during the sweep is reported instead of giving a short list.
+
 ## [0.31.1] - 2026-12-15
 
 For CanBench 0.9.2, where E-STOP holds the arm instead of dropping it. Works with older firmware

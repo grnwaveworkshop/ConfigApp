@@ -7,6 +7,8 @@ robot's profile is auto-detected after the param sweep.
     py cli.py --scan-ble             list nearby BLE devices
     py cli.py --ble                  connect over BLE by name ("DSD TECH")
     py cli.py --ble --address <MAC>  connect over BLE by address
+    py cli.py --wifi                 connect over Wi-Fi (a TeensyLink module, teensylink.local)
+    py cli.py --wifi mybot.local     the same, another module (a name or an IP, [:port])
 
 Commands:
     ping                      firmware version
@@ -35,7 +37,8 @@ import time
 import profiles
 from client import RobotClient
 from protocol import CATEGORY, ProtocolError, split_frame
-from transport import HM10_DEFAULT_NAME, BleTransport, SerialTransport
+from transport import (HM10_DEFAULT_NAME, TCP_DEFAULT_HOST, BleTransport,
+                       SerialTransport, TcpTransport)
 from version import __version__
 
 
@@ -51,6 +54,9 @@ def main() -> int:
     ap.add_argument("--baud", type=int, default=115200)
     ap.add_argument("--ble", action="store_true",
                     help="connect over BLE (HM-10 class module) instead of USB")
+    ap.add_argument("--wifi", nargs="?", const=TCP_DEFAULT_HOST, metavar="HOST[:PORT]",
+                    help="connect over Wi-Fi to a TeensyLink module on the robot's USB port "
+                         f"(default: {TCP_DEFAULT_HOST})")
     ap.add_argument("--address", default="",
                     help="BLE device address; omit to find by --name")
     ap.add_argument("--name", default=HM10_DEFAULT_NAME,
@@ -81,10 +87,15 @@ def main() -> int:
 
     if args.ble:
         transport = BleTransport(name=args.name, address=args.address)
+    elif args.wifi:
+        try:
+            transport = TcpTransport.parse(args.wifi)
+        except ValueError as e:
+            ap.error(str(e))
     elif args.port:
         transport = SerialTransport(args.port, args.baud)
     else:
-        ap.error("need --port, --ble, --list or --scan-ble")
+        ap.error("need --port, --ble, --wifi, --list or --scan-ble")
         return 2
     bot = RobotClient(transport)
     print(f"Connecting: {transport.describe()} ...")

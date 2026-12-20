@@ -29,6 +29,9 @@ slider per joint, sweep, e-stop (joints_page.py over joint_link.JointLink). With
     py app.py --bridge                       # http://127.0.0.1:8765/
     py app.py --bridge --page path/to/configurator.html
 
+The connect bar picks the link: USB (a COM port), BLE, or Wi-Fi, for a robot with a TeensyLink
+module on its USB port (transport.TcpTransport; no COM port or driver involved).
+
 Threading model: all droid I/O runs on a single background worker thread fed
 by a job queue; the render loop polls shared state, rebuilds the page when
 needed, and flushes debounced edits. Widget *creation* happens only on the
@@ -61,8 +64,8 @@ from client import RobotClient                                           # noqa:
 from joint_link import JointLink                                         # noqa: E402
 from models import TelemetryFrame, TextInfo, scale_for_key               # noqa: E402
 from protocol import ProtocolError                                       # noqa: E402
-from transport import (HM10_DEFAULT_NAME, BleTransport,                   # noqa: E402
-                       SerialTransport, TransportError)
+from transport import (HM10_DEFAULT_NAME, TCP_DEFAULT_HOST, BleTransport,  # noqa: E402
+                       SerialTransport, TcpTransport, TransportError)
 from version import __version__                                          # noqa: E402
 
 DEBOUNCE_S = 0.12
@@ -72,6 +75,7 @@ PROF_SLOW_US = 1000      # a section whose longest run is this long is shown in 
 DEFAULT_STREAM_HZ = 10
 PLOT_POINTS = 400        # rolling history per series (~20 s at 20 Hz)
 REBOOT_WAIT_S = 20.0     # how long a reboot's reconnect keeps trying (USB comes back in ~2-5 s)
+LINK_USB, LINK_BLE, LINK_WIFI = "USB", "BLE", "Wi-Fi"   # the connect bar's choices
 TERMINAL = False         # --terminal: the Terminal tab, and the console text kept for it
 
 
@@ -439,6 +443,27 @@ def _fetch_description_step() -> None:
         _save_desc_cache()
 
 
+def _wifi_file() -> Path:
+    """~/.droid_config/wifi.json - the module address last connected to."""
+    return Path.home() / ".droid_config" / "wifi.json"
+
+
+def _load_wifi_host() -> str:
+    try:
+        host = json.loads(_wifi_file().read_text(encoding="utf-8")).get("host")
+        return host if isinstance(host, str) and host else TCP_DEFAULT_HOST
+    except (OSError, ValueError, AttributeError):
+        return TCP_DEFAULT_HOST
+
+
+def _save_wifi_host(host: str) -> None:
+    try:
+        _wifi_file().parent.mkdir(parents=True, exist_ok=True)
+        _wifi_file().write_text(json.dumps({"host": host}), encoding="utf-8")
+    except OSError:
+        pass                     # only a convenience
+
+
 def job_connect(transport) -> None:
     io_q.put(lambda: _connect(transport))
 
@@ -492,6 +517,9 @@ def _connect(transport) -> None:
             pass
         raise
     bot = b
+    if isinstance(transport, TcpTransport):
+        _save_wifi_host(transport.host if transport.port == TcpTransport().port
+                        else f"{transport.host}:{transport.port}")
     with state.lock:
         state.connected = True
         state.fw = fw
@@ -592,7 +620,7 @@ def _update_text(text_id: int, info: TextInfo | None = None, **fields) -> None:
 
 def job_reboot() -> None:
     """The robot's reboot action, then reconnect. USB: the port vanishes and comes back once the
-    robot has restarted; BLE: the module stays powered, the link is opened again."""
+    robot has restarted; BLE and Wi-Fi: the module stays powered, the link is opened again."""
     def run() -> None:
         if not link_is_up():
             return
@@ -606,8 +634,12 @@ def job_reboot() -> None:
             return
         t = bot.t
         _force_disconnect("Rebooting ...")
-        again = (lambda: SerialTransport(t.port, t.baud)) if isinstance(t, SerialTransport) \
-            else (lambda: BleTransport(name=t.name, address=t.address))
+        if isinstance(t, SerialTransport):
+            again = lambda: SerialTransport(t.port, t.baud)                    # noqa: E731
+        elif isinstance(t, TcpTransport):
+            again = lambda: TcpTransport(t.host, t.port)                       # noqa: E731
+        else:
+            again = lambda: BleTransport(name=t.name, address=t.address)       # noqa: E731
         time.sleep(2.0)                       # its reply goes out, then it resets 200 ms later
         deadline = time.time() + REBOOT_WAIT_S
         while io_running and time.time() < deadline:
@@ -786,7 +818,14 @@ def on_connect() -> None:
     if state.connected:
         job_disconnect()
         return
-    if dpg.get_value("chk_ble"):
+    kind = dpg.get_value("link_kind")
+    if kind == LINK_WIFI:
+        try:
+            job_connect(TcpTransport.parse(dpg.get_value("wifi_host") or ""))
+        except ValueError as e:
+            set_status(str(e))
+        return
+    if kind == LINK_BLE:
         # Combo entries are "<address>  <name>"; with none picked, connect by name.
         sel = (dpg.get_value("ble_combo") or "").strip()
         addr = sel.split()[0] if sel else ""
@@ -799,13 +838,13 @@ def on_connect() -> None:
     job_connect(SerialTransport(port.split()[0], 115200))
 
 
-def on_toggle_ble(sender, app_data) -> None:
-    """Swap the connect bar between the USB port picker and the BLE device picker."""
-    ble = bool(app_data)
-    for tag in ("lbl_port", "port_combo", "btn_refresh"):
-        dpg.configure_item(tag, show=not ble)
-    for tag in ("lbl_ble", "ble_combo", "btn_scan"):
-        dpg.configure_item(tag, show=ble)
+def on_link_kind(sender, app_data) -> None:
+    """Swap the connect bar between the USB port, the BLE device and the Wi-Fi module's address."""
+    for kind, tags in ((LINK_USB, ("lbl_port", "port_combo", "btn_refresh")),
+                       (LINK_BLE, ("lbl_ble", "ble_combo", "btn_scan")),
+                       (LINK_WIFI, ("lbl_wifi", "wifi_host"))):
+        for tag in tags:
+            dpg.configure_item(tag, show=kind == app_data)
 
 
 def on_refresh_ports() -> None:
@@ -1265,7 +1304,8 @@ def build_layout() -> None:
 
     with dpg.window(tag="root"):
         with dpg.group(horizontal=True):
-            dpg.add_checkbox(label="BLE", tag="chk_ble", callback=on_toggle_ble)
+            dpg.add_combo([LINK_USB, LINK_BLE, LINK_WIFI], default_value=LINK_USB, tag="link_kind",
+                          width=70, callback=on_link_kind)
             dpg.add_text("Port:", tag="lbl_port")
             dpg.add_combo([], tag="port_combo", width=250)
             dpg.add_button(label="Refresh", tag="btn_refresh", callback=on_refresh_ports)
@@ -1273,6 +1313,10 @@ def build_layout() -> None:
             dpg.add_combo([], tag="ble_combo", width=250, show=False)
             dpg.add_button(label="Scan", tag="btn_scan", show=False,
                            callback=lambda: job_ble_scan())
+            dpg.add_text("Module:", tag="lbl_wifi", show=False)
+            dpg.add_input_text(tag="wifi_host", width=250, show=False, default_value=_load_wifi_host(),
+                               hint=TCP_DEFAULT_HOST, on_enter=True,
+                               callback=lambda: None if state.connected else on_connect())
             dpg.add_button(label="Connect", tag="btn_connect", callback=on_connect)
             dpg.add_button(label="Enter MTP Mode", tag="btn_mtp", callback=lambda: job_mtp_toggle(),
                            show=False)
@@ -1506,7 +1550,10 @@ def main(argv: list[str] | None = None) -> int:
                     (i for i in items if HM10_DEFAULT_NAME.lower() in i.lower()), items[0]))
         dpg.set_value("status_text", status)
         dpg.configure_item("btn_connect", label="Disconnect" if connected else "Connect")
-        dpg.configure_item("btn_mtp", show=connected,
+        # Over Wi-Fi the module holds the robot's USB port, so no PC would see the card. Exit stays,
+        # for a robot found in MTP mode
+        on_wifi = isinstance(getattr(bot, "t", None), TcpTransport)
+        dpg.configure_item("btn_mtp", show=connected and (bool(mtp_active) or not on_wifi),
                            label="Exit MTP Mode" if mtp_active else "Enter MTP Mode")
         dpg.configure_item("btn_reboot", show=connected and can_reboot)
         dpg.configure_item("tip_reboot", show=connected and can_reboot)

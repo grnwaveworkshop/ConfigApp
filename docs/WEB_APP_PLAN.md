@@ -2,8 +2,8 @@
 
 | | |
 |---|---|
-| Status | Draft plan, nothing built yet |
-| Date | 2026-12-17 |
+| Status | Draft plan; step 1 (desktop app over Wi-Fi) built in 0.32.0, the rest not started in this repo |
+| Date | 2026-12-17, updated 2026-12-20 |
 | Author | Claude (TeensyLink session), for Trevor |
 | Repos | ConfigApp (this one: the web app), TeensyLink (the module: serving it), BallBot (first user) |
 
@@ -18,7 +18,7 @@ On the way there, the desktop Droid Config gets a Wi-Fi connection too.
 ## 2. Where it stands (2026-12-17)
 
 - **Droid Config** (this repo, 0.31.1) is a Python / Dear PyGui desktop app. Its transports are
-  USB serial and BLE (`transport.py`). It has **no Wi-Fi connection**.
+  USB serial and BLE (`transport.py`). It has **no Wi-Fi connection** (added since, in 0.32.0).
 - **TeensyLink** (v0.6.0) puts a Teensy's USB on Wi-Fi. Three ways reach the Teensy's serial:
   - **TCP port 2323, the bridge:** raw bytes both ways, one client at a time (a new one replaces
     the old).
@@ -81,7 +81,7 @@ flowchart LR
 
 | Piece | What it does |
 |---|---|
-| `TcpTransport` in `transport.py` | The desktop app over Wi-Fi: `tcp://host[:2323]`. It's a socket instead of a COM port; the rest of the app is unchanged. It needs a connection-bar entry, `cli.py --tcp host`, and a Reboot that waits for the bridge's serial to come back instead of the COM port. |
+| `TcpTransport` in `transport.py` | **Built (0.32.0).** The desktop app over Wi-Fi: Wi-Fi in the connect bar, `cli.py --wifi [host[:port]]`. It's a socket instead of a COM port; the rest of the app is unchanged. Reboot opens the link again and asks `<KP>` until the robot answers. |
 | `web/app/` | The web app in plain JavaScript (ES modules, no framework, no npm), so the bundle stays small and needs no toolchain: `link.js` (WebSocket transport, reconnects), `framing.js`, `protocol.js`, `client.js`, `pages.js`, `app.js` (UI). |
 | `tools/build_web.py` | Exports `profiles/*.py` to `profiles.json`, then gzips the files and writes the bundle and its manifest. |
 | `tools/push_web.py` or `link.py www push` | Puts the bundle on a module. |
@@ -150,7 +150,7 @@ Each step ends at a check.
 | # | Step | Where | Done when | Size (estimate) |
 |---|---|---|---|---|
 | 0 | **Fix the module's Wi-Fi dropouts first.** On 2026-12-17 the robot's module fell off Wi-Fi during big downloads and stayed off until power-cycled. A tablet app is no better than its link. 2026-12-19: Wi-Fi alone (`link.py speed`) is slow there too, and the router stops answering under load; TeensyLink v0.6.1 rejoins by itself and v0.6.2 reports crashes over Wi-Fi. Channel 11 is shared with a stronger network, and the channel can't be changed. v0.6.3 resumes downloads: a 31 MB log came through two rejoins at 111 KB/s. Telemetry still needs an hour with no drop, and a drop will cut a WebSocket, so the web app must reconnect by itself (BallBot `WIRELESS_LINK_RESEARCH.md` §7). | TeensyLink | A 31 MB card download completes, and an hour of telemetry at 20 Hz runs with no drop, on the robot. | in progress |
-| 1 | Desktop Droid Config over Wi-Fi (`TcpTransport`) | ConfigApp | BallBot's settings load, change and save over Wi-Fi from the desktop app, and Reboot reconnects. | ½ day |
+| 1 | Desktop Droid Config over Wi-Fi (`TcpTransport`). Built in 0.32.0 (2026-12-20), tested against a stand-in module. | ConfigApp | BallBot's settings load, change and save over Wi-Fi from the desktop app, and Reboot reconnects. | built, check on the robot |
 | 2 | `/ws/serial` on the module, with a small serial terminal on the module's own page to test it | TeensyLink | The page's terminal sends `<KP>` and sees the reply. The TCP bridge and `/api/teensy/query` keep working beside it. 50 Hz telemetry runs for 30 min with nothing lost on a good link. | 1 day |
 | 3 | `www` storage: partition, upload, `/app/`, `link.py www` | TeensyLink | A test bundle uploads, survives a reboot and is served gzipped. Module OTA still works with the new slots. Each module is cable-flashed once. | 1 day |
 | 4 | Web app v1 (3.2) | ConfigApp | On a tablet, every BallBot setting reads, sets and saves as in the desktop app. A dump from each shows the same values. | 3–4 days |
@@ -191,8 +191,8 @@ Each step ends at a check.
 
 - `docs/ARCHITECTURE.md` (this repo): the wire protocol, module layout, profiles and threading the
   web app ports.
-- TeensyLink `README.md`: the HTTP API, the bridge, and security and limits.
-  https://github.com/grnwaveworkshop/TeensyLink/blob/main/README.md
+- TeensyLink `docs/ARCHITECTURE.md`: the HTTP API, the bridge, and the limits.
+  https://github.com/grnwaveworkshop/TeensyLink/blob/main/docs/ARCHITECTURE.md
 - BallBot `T4-IMU/docs/research/WIRELESS_LINK_RESEARCH.md` §7: where the idea started; and
   `T4-IMU/tools/robot_link.py`: config over Wi-Fi by script today.
 - ESP-IDF HTTP server, WebSocket support (`CONFIG_HTTPD_WS_SUPPORT`, `httpd_ws_send_frame_async`):
