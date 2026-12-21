@@ -50,7 +50,8 @@ PARK_STALL_S = 1.0      # as Joints.cpp kParkStallMs
 PARK_SETTLE_S = 0.3     # as Joints.cpp kParkSettleMs, kStillDegS, kStillMaxMs
 STILL_DEG_S = 3.0
 STILL_MAX_S = 2.0
-ESTOP_REPRESS_S = 1.0   # EStopLatch.hpp kRepressMs
+ESTOP_REPRESS_S = 0.3   # EStopLatch.hpp kRepressMs (0.9.3)
+ESTOP_LOWER_S = 1.0     # EStopLatch.hpp kLowerMs: the second press's ramp (0.9.3)
 MOTOR_KEYS = ("enabled", "protocol", "model", "bus", "canId")     # Joints::IsMotorSettingLocked
 _NAME_DESC = "Joint name: 0-15 letters, digits, - _ . (no spaces), shown beside J1..J6; empty = none"
 _PHASE_NOTES = {"park_move": "parking: going home", "park_settle": "parking: settling at home",
@@ -154,6 +155,7 @@ class _Joint:
     last_fault: str = ""
     phase: str = "run"      # run, park_move, park_settle, release, release_still (Joints.cpp Phase)
     phase_t: float = 0.0    # when the phase began (monotonic s)
+    release_s: float = 0.0  # release: the stiffness ramp (park.releaseMs, or E-STOP's 1 s)
     eff: float = 0.0        # goal inside the coupled limits (jointlimits.ini)
     lim_table: int = 0      # the table holding / pushing it, 0 none, -1 bad file
     lim_push: bool = False
@@ -305,14 +307,17 @@ class SimCanBench(Transport):
         except StopIteration:
             return default
 
-    def _start_release(self, J: _Joint, now: float) -> None:
-        J.phase, J.phase_t = "release", now
+    def _start_release(self, J: _Joint, now: float, ramp_s: float) -> None:
+        J.phase, J.phase_t, J.release_s = "release", now, ramp_s
         J.goal = J.sp
 
-    def _soft_disable(self, mask: int) -> None:
-        """Joints::Disable: the soft release (park.releaseMs), or off at once when it is 0."""
+    def _soft_disable(self, mask: int, ramp_s: float | None = None) -> None:
+        """Joints::Disable / releaseJoints: the soft release over ramp_s (default park.releaseMs),
+        or off at once when it is 0."""
         now = time.monotonic()
-        soft = self._key_ms("park.releaseMs", 0) > 0
+        if ramp_s is None:
+            ramp_s = self._key_ms("park.releaseMs", 0) / 1000.0
+        soft = ramp_s > 0
         for k in range(1, JOINTS + 1):
             J = self.j[k]
             if not mask & (1 << (k - 1)) or not J.enabled:
@@ -320,7 +325,7 @@ class SimCanBench(Transport):
             if not soft:
                 J.enabled, J.phase = False, "run"
             elif J.phase not in ("release", "release_still"):
-                self._start_release(J, now)
+                self._start_release(J, now, ramp_s)
         running = [self.j[k] for k in range(1, JOINTS + 1) if self.j[k].enabled and self.j[k].phase == "run"]
         if not running:
             self._streaming = False
@@ -379,7 +384,7 @@ class SimCanBench(Transport):
         return "a fault is latched: clear it first" if any(self.j[k].faulted for k in range(1, JOINTS + 1)) else ""
 
     def _estop_press(self) -> str:
-        """Joints::EStop + EStopLatch: hold first; a press a second or more after the last lowers."""
+        """Joints::EStop + EStopLatch: hold first; a press 0.3 s or more after the last lowers, over 1 s."""
         now = time.monotonic()
         same = self._estop_t and now - self._estop_t < ESTOP_REPRESS_S
         self._estop_t = now
@@ -399,9 +404,9 @@ class SimCanBench(Transport):
             self._sweeping = False
             return "holding with torque on. E-STOP again lowers the joints softly; Clear lets them move"
         if same:
-            return "already holding. Wait a second and press again to lower the joints softly"
-        self._soft_disable(0x3F)
-        return "lowering: the joints release softly, then torque off"
+            return "already holding. Press again a moment later to lower the joints softly"
+        self._soft_disable(0x3F, ESTOP_LOWER_S)
+        return "lowering: the joints release over 1 s, then torque off"
 
     def _service_reload(self) -> None:
         """CommandProtocol_ServiceReload: <KL> answers once every joint has let go."""
@@ -450,8 +455,8 @@ class SimCanBench(Transport):
                 if stopped and (J.eff == J.goal or now - J.stall_t >= PARK_STALL_S):
                     J.phase, J.phase_t = "park_settle", now
             elif J.enabled and J.phase == "park_settle" and now - J.phase_t >= PARK_SETTLE_S:
-                self._start_release(J, now)
-            elif J.enabled and J.phase == "release" and now - J.phase_t >= self._key_ms("park.releaseMs", 0) / 1000.0:
+                self._start_release(J, now, self._key_ms("park.releaseMs", 0) / 1000.0)
+            elif J.enabled and J.phase == "release" and now - J.phase_t >= J.release_s:
                 J.phase, J.phase_t = "release_still", now
             elif J.enabled and J.phase == "release_still" and (abs(J.vel) < STILL_DEG_S or now - J.phase_t >= STILL_MAX_S):
                 J.enabled, J.phase = False, "run"

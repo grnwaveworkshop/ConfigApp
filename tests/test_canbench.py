@@ -69,8 +69,8 @@ class CanBenchClientTest(unittest.TestCase):
         self.assertEqual(self.bot.joints()[2], 2)          # LIVE: a host is streaming
 
     def _estop_again(self) -> str:
-        """A separate press: a second or more after the last one."""
-        self.sim._estop_t -= 1.5
+        """A separate press: 0.3 s or more after the last one (CanBench 0.9.3)."""
+        self.sim._estop_t -= 0.5
         return self.bot.joint_estop()
 
     def test_estop_holds_then_lowers(self) -> None:
@@ -92,14 +92,20 @@ class CanBenchClientTest(unittest.TestCase):
             self.assertIn("E-STOP is on", msg, cmd)
         time.sleep(0.3)
         self.assertAlmostEqual(self.bot.joint(2).pos, here, delta=0.3)
-        # hammering the button is one press
+        # hammering the button is one press: each within 0.3 s of the one before (CanBench 0.9.3)
+        self.sim._estop_t = time.monotonic()
         for _ in range(5):
             self.assertIn("already holding", self.bot.joint_estop())
         self.assertEqual(self.bot.joints()[1], 0x3F)
-        # a separate press lowers: the soft release, not off at once
+        # a separate press lowers: over 1 s whatever park.releaseMs is, not off at once
+        self.bot.set("park.releaseMs", 5000)
         self.assertIn("lowering", self._estop_again())
+        t0 = time.monotonic()
         self.assertEqual(self.bot.joints()[1], 0x3F)
         self.assertIn("releasing", self.bot.joint(2).note)
+        self.assertTrue(wait_for(lambda: "waiting until still" in self.bot.joint(2).note or self.bot.joints()[1] == 0,
+                                 timeout=3.0))
+        self.assertLess(time.monotonic() - t0, 2.0)        # the 1 s ramp, not park.releaseMs' 5 s
         self.assertTrue(wait_for(lambda: self.bot.joints()[1] == 0, timeout=5.0))
         # all off: enable is a fresh start
         self.assertEqual(self.bot.joint_enable(0x3F), (0x3F, ""))
@@ -131,6 +137,23 @@ class CanBenchClientTest(unittest.TestCase):
         t0 = time.monotonic()
         self.bot.reload()                                 # nothing on: at once
         self.assertLess(time.monotonic() - t0, 0.3)
+
+    def test_estop_is_not_held_up_by_a_reload(self) -> None:
+        # Reload waits up to 14 s for the joints to let go; an E-STOP pressed meanwhile goes out at once
+        import threading
+        self.bot.set("park.releaseMs", 1500)
+        self.bot.joint_enable(0x3F)
+        done = threading.Event()
+        threading.Thread(target=lambda: (self.bot.reload(), done.set()), daemon=True).start()
+        self.assertTrue(wait_for(lambda: self.sim._reload))
+        t0 = time.monotonic()
+        said = self.bot.joint_estop()
+        self.assertLess(time.monotonic() - t0, 0.3)
+        self.assertFalse(done.is_set())                   # the reload is still waiting
+        self.assertIn("releasing", said)                  # as the board says it: they carry on letting go
+        self.assertEqual(self.sim.sent[-2:], ["KL", "KJX"])
+        self.assertTrue(done.wait(4.0))                   # and the reload still gets its answer
+        self.assertEqual(self.bot.joints()[1], 0)
 
     def test_reload_cancelled_by_an_enable(self) -> None:
         self.bot.joint_enable(1)

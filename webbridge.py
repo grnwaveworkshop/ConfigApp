@@ -10,7 +10,7 @@ A small HTTP server on 127.0.0.1 (never the network) that
         POST /api/disable {"mask": 63}        -> no mask = every joint
         POST /api/estop                       -> {"ok", "msg", "holding"}: msg = what the robot says;
                                                 holding = torque is still on (CanBench 0.9.2+: the first
-                                                press holds, one a second or more later lowers)
+                                                press holds, one 0.3 s or more later lowers)
         POST /api/zero    {"joint": 2}
         POST /api/action  {"command": "home"}
         GET  /api/config                     -> {"robot", "fw", "settings": [{key, value, min, max, raw, scale}],

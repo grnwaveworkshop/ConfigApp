@@ -132,7 +132,7 @@ connection via `<KC>` + a `<KN##>` sweep; nothing is hardcoded client-side.
 |---|---|
 | `framing.py` | Byte-level `<...>` frame reader, mirrors the firmware's `SerialPacket.hpp`; returns the console text between frames too |
 | `transport.py` | `SerialTransport` (pyserial), `BleTransport` (bleak, HM-10) and `TcpTransport` (Wi-Fi: a TeensyLink module; IPv4 lookup, keepalive, replies up to 4 s late through `reply_timeout`) behind a `Transport` ABC |
-| `protocol.py` | Request/reply correlation + telemetry routing on top of a transport; everything not `<K...>` to the console handler. A `<KN##>` / `<KG##>` / `<KS##>` / `<KD##>` reply about another key than the one asked is a late one and is dropped |
+| `protocol.py` | Request/reply correlation + telemetry routing on top of a transport; everything not `<K...>` to the console handler. A `<KN##>` / `<KG##>` / `<KS##>` / `<KD##>` reply about another key than the one asked is a late one and is dropped. `request_apart()` (for `<KL>`, which CanBench answers only after its joints let go) waits for its reply by tag without holding up other requests, so an E-STOP goes out meanwhile |
 | `console.py` | `ConsoleLog`: the console text as lines (thread-safe, last 3000), with the app's own link lines |
 | `terminal_page.py` | The Terminal tab (`--terminal`): the log, following the newest line; Clear, Copy all, Save |
 | `client.py` | `RobotClient` - high-level get/set/save/reload/stream API |

@@ -10,6 +10,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.32.1] - 2026-12-20
+
+### Fixed
+- **E-STOP is no longer held up by Reload from SD.** Since 0.31.1 a reload waits up to 14 s for CanBench
+  to let the joints go softly, and until it answered nothing else could be sent: an E-STOP from the Joints
+  tab or a bridge page went out only after the reload. Now the reload waits on its own and other requests
+  go out meanwhile. CanBench 0.9.2 answers an E-STOP during that soft release with "the joints are already
+  releasing": they carry on sinking slowly. Tested against the simulated board, not yet on Max.
+
+### Changed
+- For CanBench 0.9.3: the simulated board takes a second E-STOP press 0.3 s or more after the last
+  (was 1 s) and lowers the joints over 1 s whatever `park.releaseMs` is; the E-STOP tooltip and the
+  bridge's API notes say 0.3 s.
+
 ## [0.32.0] - 2026-12-20
 
 Droid Config over Wi-Fi, for a robot with a TeensyLink module on its USB port (BallBot). Tested against

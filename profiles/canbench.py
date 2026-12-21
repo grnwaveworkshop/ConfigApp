@@ -110,7 +110,7 @@ JOINT_BUTTONS: list[tuple[str, str, str]] = [
 JOINT_NAMES = True              # <KJN>: names (joint.jN.name, set on the Config tab, page 'joint')
 JOINT_LIMITS = True             # the Limits tab: coupled limits, jointlimits.ini (<KJL>, <KF...>; 0.6.0+)
 ESTOP_HELP = ("First press: every joint brakes and holds with torque on, and nothing new moves them.\n"
-              "Press again a second or more later: they let go softly, then torque goes off.\n"
+              "Press again 0.3 s or more later: they let go softly, then torque goes off.\n"
               "Quick repeated presses count as one, so hammering it never lowers the arm.\n"
               "Clear faults ends it: the joints may move again.\n"
               "(Firmware before CanBench 0.9.2: every joint off at once.)")

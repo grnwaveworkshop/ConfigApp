@@ -127,8 +127,9 @@ class RobotClient:
     def reload(self) -> dict[str, ParamInfo]:
         """<KL> - discard RAM edits, re-read config.ini from SD. CanBench 0.9.2+ lets joints with
         torque on go softly first (park.releaseMs, at most 10 s, then up to 2 s until still) and
-        answers after that, or <KL,0,why> if it didn't reload."""
-        _tag, args = split_frame(self.proto.request(f"{CATEGORY}L", timeout=RELOAD_TIMEOUT_S))
+        answers after that, or <KL,0,why> if it didn't reload. Other requests go out while it waits
+        (request_apart), so an E-STOP is never held up behind a reload."""
+        _tag, args = split_frame(self.proto.request_apart(f"{CATEGORY}L", timeout=RELOAD_TIMEOUT_S))
         if len(args) > 1 and args[0] == "0":
             raise ProtocolError(",".join(args[1:]).strip())
         return self.refresh_params()
@@ -247,7 +248,7 @@ class RobotClient:
 
     def joint_estop(self) -> str:
         """<KJX> - e-stop. Returns what the robot says about it. CanBench 0.9.2+: the first press
-        holds every joint with torque on, another a second or more later lowers them, and it says
+        holds every joint with torque on, another 0.3 s or more later lowers them, and it says
         which; before 0.9.2 every joint went off at once and it said nothing. RX-80B: every joint
         off, with a warning if its RC mode switch would take it back."""
         tag, args = split_frame(self.proto.request(f"{CATEGORY}JX", timeout=3.0))

@@ -182,6 +182,25 @@ class LateReplyTests(unittest.TestCase):
         self.assertRaises(ProtocolError, self.ask, "KG0")
         self.assertEqual(self.ask("KP"), "KP,738")
 
+    def test_a_slow_reply_apart_lets_other_requests_through(self) -> None:
+        # <KL> (request_apart) waits for its own tag; a ping meanwhile gets its own answer
+        import threading
+        self.mod.delay = {"KM": 0.4}
+        got: list = []
+        th = threading.Thread(target=lambda: got.append(self.bot.proto.request_apart("KM", timeout=1.0)))
+        th.start()
+        time.sleep(0.05)
+        t0 = time.monotonic()
+        self.assertEqual(self.ask("KP"), "KP,738")
+        self.assertLess(time.monotonic() - t0, 0.2)
+        th.join()
+        self.assertEqual(got, ["KM,0"])
+
+    def test_a_late_reply_apart_does_not_answer_a_ping(self) -> None:
+        self.mod.delay = {"KM": 0.3, "KP": 0.15}
+        self.assertRaises(ProtocolError, self.bot.proto.request_apart, "KM", 0.2)
+        self.assertEqual(self.ask("KP"), "KP,738")
+
     def test_an_error_still_answers(self) -> None:
         self.assertEqual(self.ask("KZ"), "KE0,1")
 

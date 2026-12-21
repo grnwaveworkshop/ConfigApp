@@ -63,6 +63,10 @@ class Protocol:
         self._reader = FrameReader()
         self._lock = threading.Lock()
         self._resp: "queue.Queue[str]" = queue.Queue()
+        # request_apart(): its reply, by tag, goes to its own queue; and a tag once asked apart
+        # never answers request(), not even late
+        self._apart: dict[str, "queue.Queue[str]"] = {}
+        self._apart_tags: set[str] = set()
         self._on_telemetry: Callable[[str], None] | None = None
         self._on_notice: Callable[[str], None] | None = None
         self._on_console: Callable[[str], None] | None = None
@@ -103,7 +107,8 @@ class Protocol:
                 if self._on_notice:
                     self._on_notice(frame)
             else:
-                self._resp.put(frame)
+                box = self._apart.get(split_frame(frame)[0])
+                (box if box is not None else self._resp).put(frame)
 
     def _drop_frame_eol(self, text: str) -> str:
         """The text after a <K...> frame, without the frame's own line break."""
@@ -149,8 +154,39 @@ class Protocol:
                 except queue.Empty as e:
                     raise ProtocolError(f"no reply to <{body}>") from e
                 tag = split_frame(frame)[0]
-                if tag != asked and _KEY_REPLY.fullmatch(tag):
+                if tag != asked and (_KEY_REPLY.fullmatch(tag) or tag in self._apart_tags):
                     continue             # the late answer to an earlier request
                 if about_key and tag != asked and not tag.startswith(CATEGORY + "E"):
                     continue             # likewise, of another kind (<KP>, <KC>)
                 return frame
+
+    def request_apart(self, body: str, timeout: float) -> str:
+        """Send <body> and wait for its reply without holding up other requests meanwhile. For a
+        slow command: CanBench answers <KL> only once its joints have let go (up to 14 s), and an
+        E-STOP sent during that wait must go out at once, not after it.
+
+        The reply is the next frame tagged like the request (<KL> -> <KL,...>), so only for a
+        command every firmware answers with its own tag: an error frame (<KE...>) is not taken
+        as its reply, and the request then times out. timeout is raised to the transport's
+        reply_timeout."""
+        timeout = max(timeout, self.t.reply_timeout)
+        tag = split_frame(body)[0]
+        if not self.t.is_open:
+            raise ProtocolError("link is down")
+        box: "queue.Queue[str]" = queue.Queue()
+        with self._lock:                 # the write only: no other request's bytes in between
+            if tag in self._apart:
+                raise ProtocolError(f"<{tag}> is already waiting for its reply")
+            self._apart_tags.add(tag)
+            self._apart[tag] = box
+            try:
+                self.t.write(f"<{body}>".encode("ascii"))
+            except TransportError as e:
+                del self._apart[tag]
+                raise ProtocolError(str(e)) from e
+        try:
+            return box.get(timeout=timeout)
+        except queue.Empty as e:
+            raise ProtocolError(f"no reply to <{body}>") from e
+        finally:
+            self._apart.pop(tag, None)
