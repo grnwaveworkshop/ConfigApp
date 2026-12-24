@@ -68,7 +68,8 @@ ACTIONS = [("Motors", "Enable all", "enable"), ("Motors", "Disable all", "disabl
            ("Takes", "Record start/stop", "rec:toggle"), ("Takes", "Play last take", "play:last"),
            ("Takes", "Log start/stop", "log:toggle"), ("Takes", "List files", "files"),
            ("Bus", "Scan buses", "scan"), ("System", "Status", "status")]
-FOLLOW_TAU = 0.03       # Joints.cpp kFollowTau: a playing joint's setpoint closes on its goal in 30 ms
+FOLLOW_TAU = 0.03       # FollowStep.hpp kFollowTau: a playing joint's setpoint closes on its goal in 30 ms
+CATCH_UP_SHARE = 0.5    # FollowStep.hpp kCatchUpShare: of maxAcc, for slowing the catch-up (0.9.4)
 MIN_LEAD_S = 0.3        # Playback.cpp kMinLeadMs
 # FileTransfer::Allowed: read these; write the first two kinds only
 _READ_NAMES = re.compile(r"(jointlimits\.ini|sequences\.ini|config\.ini|REC/REC_\d+\.csv|LOG/LOG_\d+\.csv)$", re.I)
@@ -77,8 +78,15 @@ _WRITE_NAMES = re.compile(r"(jointlimits\.ini|sequences\.ini|REC/REC_\d+\.csv)$"
 
 def follow_step(pos: float, vel: float, goal: float, rate: float, vmax: float, amax: float,
                 lo: float, hi: float, h: float) -> tuple[float, float]:
-    """FollowStep.hpp (CanBench 0.9.1): one tick of a joint following a curve -> (vel, pos)."""
-    v = rate + (goal - pos) / FOLLOW_TAU
+    """FollowStep.hpp (CanBench 0.9.4): one tick of a joint following a curve -> (vel, pos)."""
+    err = goal - pos
+    catch_up = err / FOLLOW_TAU
+    if amax > 0:
+        a = CATCH_UP_SHARE * amax
+        d_lin = a * FOLLOW_TAU * FOLLOW_TAU
+        if abs(err) > d_lin:
+            catch_up = math.copysign(math.sqrt(2 * a * (abs(err) - 0.5 * d_lin)), err)
+    v = rate + catch_up
     v = max(-vmax, min(vmax, v))
     if amax > 0 and h > 0:
         v = vel + max(-amax * h, min(amax * h, v - vel))

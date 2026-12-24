@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.32.2] - 2026-12-23
+
+### Changed
+- For CanBench 0.9.4: on the simulated board, a joint held back by its `maxAcc` no longer swings either
+  side of a curve while catching up with it (`follow_step`, the twin of `FollowStep.hpp`). Compared with
+  the compiled firmware code; the app itself is unchanged.
+
 ## [0.32.1] - 2026-12-20
 
 ### Fixed
