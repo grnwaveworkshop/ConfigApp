@@ -8,7 +8,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
+## [0.33.1] - 2026-12-24
+
+### Fixed
+- **Stop and IDLE in TEST** (banner, editors, the Pad's Stop, the leave dialog): nothing asked for earlier goes
+  out after them. Before, a Pad button with several actions went on with its next one, and actions clicked while
+  an upload held the queue ran when it ended. The status line names what wasn't sent.
+- **Stop** is now also in the button, modifier and *Edit line* windows and, in TEST, in *Reboot the robot?*:
+  while one is open the banner's buttons can't be pressed.
+- Leaving TEST: a droid that doesn't answer is asked twice, and then the app still asks what to do; before,
+  one lost reply was enough to disconnect or close without a word. Two mode reads at the same time no longer
+  cost one of them its reply.
+- The rule being edited comes back after **Cancel** when the window's X was pressed twice, and when the droid
+  refused IDLE: then the dialog opens again and says why.
+- Events tab: **Test now** shows its own help again in the rule and activity editors (since 0.33.0 it was in
+  **Stop**'s).
+
+### Documentation
+- Review of README, ARCHITECTURE and the web app plan against the code. Corrected: what E-STOP does (README
+  said it drops the joints at once; since CanBench 0.9.2 the first press holds them), the robots' mode names
+  and key prefixes. Added: the `<KA>`, `<KM>`, `<KFX>`, `<KJR>`, `<KJA>` and `<KE>` messages, the missing files
+  in the module table, the threads of the newer tabs, `bleak`, and how to run the tests.
+- Joints tab help for CanBench: the second E-STOP press counts from 0.3 s, not "a second later".
 
 ## [0.33.0] - 2026-12-24
 

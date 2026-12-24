@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import io
 import sys
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -25,6 +26,7 @@ from protocol import ProtocolError  # noqa: E402
 from sim_canbench import SimCanBench  # noqa: E402
 from sim_orchestron import AUTO, CONTROL, IDLE, TEST, SimOrchestron  # noqa: E402
 from sim_rx80b import SimRx80b  # noqa: E402
+from transport import TransportError  # noqa: E402
 
 # What the firmware's own WritePing() (src/serial/LinkFormat.cpp, 2.47.0) printed for its three boards
 KP_247 = ["24700,1,Orchestron,T4VOC-301 R3.1.D,127,8", "24700,1,Orchestron,T4VOC-300 R3.0,127,8",
@@ -162,6 +164,33 @@ class ModesAndStatusTest(SimTest):
         self.assertEqual(bot.snapshot().status, 42)
         self.assertEqual(bot.snapshot().raw["s1"], 120)   # and the fields before it are in place
         self.assertEqual(bot.snapshot().raw["freeRam"], 300000)
+
+    def test_5_two_snapshots_at_once(self) -> None:
+        sim = SimOrchestron("2.47.0")
+        bot = self.link(sim)
+        held, real = [], sim.write
+
+        def write(data: bytes) -> None:                      # answers only once both have asked
+            held.append(data)
+            if len(held) == 2:
+                for d in held:
+                    real(d)
+        got: list = []
+        with mock.patch.object(sim, "write", write):
+            asks = [threading.Thread(target=lambda: got.append(bot.snapshot().raw["mode"])) for _ in range(2)]
+            for t in asks:
+                t.start()
+            for t in asks:
+                t.join(5)
+        self.assertEqual(got, [CONTROL, CONTROL])
+        self.assertFalse(bot.proto._tele_boxes)
+
+    def test_5_a_failed_snapshot_leaves_nothing_waiting(self) -> None:
+        bot = self.link(SimOrchestron("2.47.0"))
+        with mock.patch.object(bot.t, "write", side_effect=TransportError("gone")), self.assertRaises(ProtocolError):
+            bot.snapshot()
+        self.assertFalse(bot.proto._tele_boxes)
+        self.assertEqual(bot.snapshot().raw["mode"], CONTROL)
 
     def test_5_older_firmware_has_none(self) -> None:
         bot = self.link(SimOrchestron("2.46.0"))

@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Status | Draft plan; step 1 (desktop app over Wi-Fi) built in 0.32.0, the rest not started in this repo |
-| Date | 2026-12-17, updated 2026-12-20 |
+| Date | 2026-12-17, updated 2026-12-24 |
 | Author | Claude (TeensyLink session), for Trevor |
 | Repos | ConfigApp (this one: the web app), TeensyLink (the module: serving it), BallBot (first user) |
 
@@ -32,7 +32,8 @@ On the way there, the desktop Droid Config gets a Wi-Fi connection too.
 - **The `<K...>` protocol is already generic** (ARCHITECTURE.md):
   - pages come from the key names;
   - scales come from `<KN>`;
-  - the robot is recognised from its key prefixes.
+  - the robot is recognised from its key prefixes. (Since 2026-12-24, Droid Config 0.33.0: firmware with
+    link format 1, Orchestron 2.47.0+, says in `<KP>` who it is and what it has, and that comes first.)
 
   Only the telemetry layout lives in `profiles/`. So a web version needs no per-robot code beyond
   those profiles.
@@ -89,13 +90,17 @@ flowchart LR
 
 **Web app v1, what's in it:**
 - **Connect:** `<KP>`, the key sweep (`<KC>`, `<KN##>`, `<KD##>`), text keys (`<KX>`), the actions
-  list (`<KA>`), and robot detection by key prefix.
+  list (`<KA>`), and robot detection as the desktop app does it: by `<KP>` if it says who the robot is
+  (`profiles/identity.py`), else by key prefix. A newer link format gets the settings pages only.
 - **Settings:** the pages and sub-tabs from the dotted key names. A slider or number field per key,
   with scale and description, sending `<KS>` after a 120 ms debounce. Text keys as dropdowns (for
   example BallBot's `ctrl.policy.file`). Save (`<KW>`) and Reload (`<KL>`).
 - **Dashboard:** the profile's telemetry groups at 20 Hz, as numbers and a few small plots.
 - **Terminal:** the console text, as `protocol.py` routes it.
 - **Reboot** when the robot lists it, then a reconnect.
+- **TEST** (Orchestron 2.47.0+): the radio can't stop the droid in this mode, so Stop and IDLE must stay on
+  screen, as in the desktop app. A web page can be closed without being asked; what the droid does then is
+  still open.
 - **A touch-first layout** that works on a phone, a tablet and a PC browser.
 
 **Not in v1:**
@@ -132,9 +137,9 @@ sequenceDiagram
   B->>M: GET /app/ (gzip)
   B->>M: open WebSocket /ws/serial
   B->>T: <KP> (through M)
-  T-->>B: <KP,version>
+  T-->>B: <KP,version> (2.47.0+: and format, name, board, features, joints)
   B->>T: <KC>, then <KN##> and <KD##> per key, <KX>, <KA>
-  Note over B: pages from the key names, the robot from its key prefixes
+  Note over B: pages from the key names, the robot from KP or its key prefixes
   B->>T: <KR20>
   T-->>B: <KT,...> 20 times a second
   B->>T: <KS##,value> on an edit, <KW> on Save

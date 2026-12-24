@@ -1,5 +1,5 @@
 """Headless REPL for the <K...> protocol - smoke test and scripting. Works
-against any robot in the family (RX-80B, Orchestron, T4-IMU); the connected
+against any robot in the family (RX-80B, Orchestron, T4-IMU, CanBench); the connected
 robot's profile is auto-detected after the param sweep, from what it says in <KP> (Orchestron
 2.47.0+) or from its settings.
 

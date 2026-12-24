@@ -15,6 +15,8 @@ Turns out — almost nothing:
 
 So there's one app, and a small `profiles/` folder that tells it how to decode telemetry for whichever robot answers the ping.
 
+(T4-IMU is the firmware of BallBot, the balancing robot: version numbers below that say BallBot are T4-IMU's.)
+
 ## ✨ Features
 
 - 🔍 **Auto-detection** — connects, sweeps the parameter table, matches key-prefix "fingerprints" against known robots, and picks the right profile. No manual robot selection. Orchestron 2.47.0+ says itself who it is, on which board and what it can do, and the tabs follow that; a robot newer than the app gets its settings pages and a note to update.
@@ -26,7 +28,7 @@ So there's one app, and a small `profiles/` folder that tells it how to decode t
 - 🎛️ **Events** — Orchestron 2.31.0+: edit what the transmitter's switches, sticks and button pad do (`events.ini`) with dropdowns, **Learn** (move the control, it picks the channel), **Test**, the robot's own check of every line, and a live *fired* marker per rule. Works offline on a file too. 0.9.0 adds an **Activities** tab (random sounds, music playlists, sequences picked now and then, AUTO idle motion) and moving rules up and down. 0.12.0 (Orchestron 2.36.0) adds a **Buttons** tab: named buttons on any channel, each with a live *down* light, and **Capture** (hold the transmitter button, press Capture) to take its channel and value; rules use them with click / double / long / release and banks, and `cycle(...)` takes turns between 2 or 3 actions. 0.13.0 (Orchestron 2.37.0) adds the **repeat** gesture (fires again and again while a button is held, like a key's auto-repeat) and `set:KEY+=N` / `set:KEY-=N` (raise or lower a setting by a step, stopping at its range), for volume up / down buttons. 0.14.0 (Orchestron 2.38.0): random sounds and music are independent switches, so chatter can run during non-stop music; rules and activities can test `norandom` / `nomusic` (that one off). For Orchestron 2.47.0 the mode MANUAL is called `test`: files with either word open, and a file saved to an older robot is written in its words.
 - 📂 **Text settings with dropdowns** — firmware with text keys (`<KX>`, BallBot 0.7.9+) gets a dropdown of the robot's own choices on the key's page, with what the robot did beside it. BallBot's `ctrl.policy.file` lists the learned policies on its SD card; picking one loads it (disarmed) and **Rescan** looks again after you copy files over.
 - 🔁 **Reboot** — robots whose action list has `reboot` (BallBot 0.7.2+) get a **Reboot** button in the top bar: it asks first, restarts the board (refused while armed) and reconnects by itself, over USB, BLE or Wi-Fi.
-- 🦾 **Joints** — robots that answer `<KJ>` get a **Joints** tab: CanBench 0.1.0+ (six CAN joints on the T4CONX6) and RX-80B 2.10.0+ (Bob: head pitch/roll/yaw, three rings, visor, lifter, elbow, wrist). Per joint: a torque switch, a target slider over its endpoints, a speed slider, a Sweep tick box and the measured position; plus Enable all, Disable all, **E-STOP**, Clear faults, Home, Start/Stop sweep and Save to SD. The robot's profile adds the rest: CanBench has CAN id, torque/temperature, **Zero** and Scan buses; Bob has **Calibrate**. Sliders move enabled joints only (the robot clamps them); a disabled joint's slider follows the real joint. **Takes** (0.20.0): Record the joints while you move the arm by hand (torque off), then Play the take back on the joints with torque on, at full or reduced speed. Takes are saved as `takes/<robot>/REC_NNN.csv` in Orchestron's take format. **0.22.0** (CanBench 0.5.0+): joints show their names (`joint.jN.name`, set on the Config tab); **Park** sends the enabled joints home and lets go softly, **Set home here** takes the arm's pose (torque off, posed by hand) as home, and Disable now lets go softly too (E-STOP still drops at once).
+- 🦾 **Joints** — robots that answer `<KJ>` get a **Joints** tab: CanBench 0.1.0+ (six CAN joints on the T4CONX6) and RX-80B 2.10.0+ (Bob: head pitch/roll/yaw, three rings, visor, lifter, elbow, wrist). Per joint: a torque switch, a target slider over its endpoints, a speed slider, a Sweep tick box and the measured position; plus Enable all, Disable all, **E-STOP**, Clear faults, Home, Start/Stop sweep and Save to SD. The robot's profile adds the rest: CanBench has CAN id, torque/temperature, **Zero** and Scan buses; Bob has **Calibrate**. Sliders move enabled joints only (the robot clamps them); a disabled joint's slider follows the real joint. **Takes** (0.20.0): Record the joints while you move the arm by hand (torque off), then Play the take back on the joints with torque on, at full or reduced speed. Takes are saved as `takes/<robot>/REC_NNN.csv` in Orchestron's take format. **0.22.0** (CanBench 0.5.0+): joints show their names (`joint.jN.name`, set on the Config tab); **Park** sends the enabled joints home and lets go softly, **Set home here** takes the arm's pose (torque off, posed by hand) as home, and Disable now lets go softly too. **E-STOP** (CanBench 0.9.2+): the first press brakes and holds with torque on, another press 0.3 s or more later lowers the arm softly, and Clear faults ends it; older CanBench firmware and Bob switch every joint off at once.
 - 🧭 **Limits** (0.23.0, CanBench 0.6.0+) — coupled joint limits: one joint's range depends on another's (the elbow's by the shoulder's). Record the arm hand-guided through its safe poses, Learn, check the band on the map, Send to robot as `jointlimits.ini`. On the robot, moving the lead folds the follower out of its way and the follower stops at the edge.
 - 🎬 **Board takes and sequences** (0.24.0, CanBench 0.7.0+) — the Joints tab's **Board** rows: Record, Play last take and Log on the board itself (no PC timing in the loop; takes and logs are written to its SD card once every joint is off), list and download its card. Then make a sequence from one or more takes (0.28.0: the Sequence row has its own take list, and a downloaded take is picked there by itself): **Smooth** (low-pass, Hz), **Tolerance** (how far the keys' curve may stray), **Curve** (pchip by default), **Process** writes `[sequence.NAME]` into `takes/<robot>/sequences.ini` and `NAME.json` for Motion Studio; edit it there and **Import JSON** back; **Upload sequences.ini** and **Play sequence** (`seq:NAME`) on the board's Sequencer. The same from the command line: `py takeproc.py takes/CanBench/board_REC_003.csv --tol 0.5 --name nod --ini sequences.ini --json nod.json`.
 - 🌱 **AUTO on the board** (0.29.0, CanBench 0.9.0+) — the Board rows' **Auto** row: pick a style (Random move and pause, Spring, Smooth noise, Look around), **Start AUTO**, and the board moves the joints with torque on by itself around the pose they are in; **Size** and **Pace** change it live. No PC needed once it runs; **AUTO off** fades back and holds.
@@ -84,7 +86,7 @@ In the CLI:
 | Robot | Signature keys |
 |---|---|
 | **RX-80B** | `hero.*`, `lift.*` |
-| **Orchestron** | `stormtrooper.*`; 2.47.0+: its name in `<KP>` |
+| **Orchestron** | 2.47.0+: its name in `<KP>`, whatever its keys. Older: `stormtrooper.*`, `fx.*`, `react.*` |
 | **CanBench** | `joint.*` (checked first: a robot with `joint.*` is CanBench even if it also has `ctrl.*`) |
 | **T4-IMU** | `ctrl.*`, `est.*`, `cal.*`, `drive.*`, `diag.*` (v0.6.94+); `balance.*`, `velocity.*`, `turn.*`, `kin.*`, `phys.*`, `imu.*`, `move.*` (older) |
 
@@ -93,6 +95,7 @@ An unrecognized robot still works for config editing (`profiles/base.py`) — it
 ## 📖 Docs
 
 - [Architecture](docs/ARCHITECTURE.md) — protocol reference, module layout, how auto-detection and paging work
+- [Web app plan](docs/WEB_APP_PLAN.md) — Droid Config in a tablet's browser, served by a TeensyLink module (draft; only the desktop app's Wi-Fi link is built)
 - [Changelog](CHANGELOG.md)
 
 ## 🛠️ Requirements
@@ -100,3 +103,6 @@ An unrecognized robot still works for config editing (`profiles/base.py`) — it
 - Python 3.10+
 - `pyserial` (always)
 - `dearpygui` (GUI only — the CLI works without it)
+- `bleak` (Bluetooth LE only)
+
+Tests, against simulated robots (no board needed): `py -m unittest discover tests`

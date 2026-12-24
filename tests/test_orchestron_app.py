@@ -18,7 +18,9 @@ import dearpygui.dearpygui as dpg  # noqa: E402
 import app  # noqa: E402
 import events_page as ep  # noqa: E402
 import eventsini as ev  # noqa: E402
+import pad_page  # noqa: E402
 import profiles  # noqa: E402
+from pad import PadButton  # noqa: E402
 from sim_canbench import SimCanBench  # noqa: E402
 from sim_orchestron import CONTROL, IDLE, TEST, SimOrchestron  # noqa: E402
 
@@ -43,12 +45,19 @@ class AppTest(unittest.TestCase):
         app.state = app.AppState()
         ep.init(app.io_q.put, lambda: app.bot if app.link_is_up() else None, app.set_status,
                 lambda: [p.key for p in app.state.params], lambda: None, app.joint_names,
-                lambda: app.action_now("stop"))
+                lambda: app.action_now("stop"), app._until_stop)
+        pad_page.init(app._pad_action, app._pad_play_state, stop_robot=app._pad_stop)
 
     def tearDown(self) -> None:
         app._force_disconnect("")
         jobs()
         profiles.active = profiles.base
+
+    def wait(self, cond, what: str = "") -> None:
+        end = time.time() + 5
+        while not cond():
+            self.assertLess(time.time(), end, f"timed out {what}")
+            time.sleep(0.005)
 
     def connect(self, sim):
         app._connect(sim)
@@ -172,6 +181,8 @@ class TestModeTest(AppTest):
             jobs()
         self.assertTrue(app.state.connected and not app.state.close_now)
         self.assertIn("couldn't leave TEST - no", app.state.status)
+        self.assertEqual(app.state.leave_ask, "close")         # the dialog comes back, with the reason
+        self.assertIn("no", app.state.leave_why)
 
     def test_4_staying_and_a_lost_link_say_so(self) -> None:
         sim = self.connect(SimOrchestron("2.47.0"))
@@ -180,20 +191,148 @@ class TestModeTest(AppTest):
         app._leave("disconnect")
         self.assertIn("stays in it", app.state.status)
         self.assertEqual(sim.mode, TEST)
+
+    def test_4_no_answer_in_test_still_asks(self) -> None:
         sim = self.connect(SimOrchestron("2.47.0"))
         sim.mode = TEST
         app._read_mode()
-        sim.answers = False                                   # hangs: nothing to ask, so go
-        with mock.patch.object(app.bot.proto, "request_telemetry", side_effect=app.ProtocolError("no reply")):
-            self.assertEqual(self.leave("close"), "")
+        real, gone = app.bot.proto.request_telemetry, app.ProtocolError("no reply")
+        with mock.patch.object(app.bot.proto, "request_telemetry", side_effect=[gone, real()]):
+            self.assertEqual((self.leave("close"), app.state.leave_why), ("close", ""))     # one lost reply
+        with mock.patch.object(app.bot.proto, "request_telemetry", side_effect=gone):
+            self.assertEqual(self.leave("close"), "close")
+        self.assertIn("isn't answering", app.state.leave_why)
+        self.assertTrue(app.state.connected and not app.state.close_now)
+        app._leave("close")                                   # "Stay in TEST and close" needs no answer
         self.assertTrue(app.state.close_now)
-        self.assertIn("stays in it", app.state.status)
+
+    def test_4_no_answer_outside_test_leaves_at_once(self) -> None:
+        self.connect(SimOrchestron("2.47.0"))
+        with mock.patch.object(app.bot.proto, "request_telemetry", side_effect=app.ProtocolError("no reply")) as ask:
+            self.assertEqual(self.leave("close"), "")
+        self.assertEqual(ask.call_count, 1)
+        self.assertTrue(app.state.close_now)
+
+    def in_test_mode(self):
+        sim = self.connect(SimOrchestron("2.47.0"))
+        sim.mode = TEST
+        app._read_mode()
+        sim.actions_run.clear()
+        return sim
+
+    def test_4_stop_and_idle_drop_what_still_waits(self) -> None:
+        for press, go in (("stop", app.action_now), ("mode:idle", app.action_now), ("stop", lambda _c: pad_page._stop())):
+            with self.subTest(press=press):
+                sim = self.in_test_mode()
+                app.job_action("seq:wave")                    # clicked while the queue is held up
+                ep.job_test(["seq:nod", "seq:wave"])
+                go(press)
+                self.wait(lambda: sim.actions_run, press)
+                jobs()
+                self.assertEqual(sim.actions_run, [press])
+                self.assertIn("not sent", app.state.status)
+                app.job_action("seq:wave")                    # asked for after it: as always
+                jobs()
+                self.assertEqual(sim.actions_run, [press, "seq:wave"])
+                app._force_disconnect("")
+
+    def test_4_stop_beats_an_action_waiting_for_the_link(self) -> None:
+        sim = self.in_test_mode()
+        lock = app.bot.proto._lock
+        with lock:                                            # another request is under way
+            app.job_action("seq:wave")
+            worker = threading.Thread(target=jobs)
+            worker.start()                                    # past the queue, waiting for its turn
+            time.sleep(0.05)
+            app.action_now("stop")
+        self.wait(lambda: sim.actions_run, "stop")
+        worker.join(5)
+        self.assertEqual(sim.actions_run, ["stop"])
+
+    def test_4_stop_and_idle_end_a_pad_button(self) -> None:
+        ends = {"stop": lambda: app.action_now("stop"), "idle": lambda: app.action_now("mode:idle"),
+                "leave dialog's IDLE": lambda: (app.job_leave_test("disconnect"), jobs()), "pad's Stop": pad_page._stop}
+        for name, press in ends.items():
+            with self.subTest(press=name):
+                sim, run = self.in_test_mode(), pad_page.S.runner
+                run.start(PadButton("Show", ["seq:wave", "wait 0.3", "seq:nod"], 0))
+                self.wait(lambda: "seq:wave" in sim.actions_run, "seq:wave")
+                press()
+                self.wait(lambda: not run.busy(), "the end of the button")
+                time.sleep(0.35)
+                self.assertNotIn("seq:nod", sim.actions_run)
+                self.assertEqual(run.status, "Show: stopped")
+                self.assertEqual(sim.actions_run[1:], ["stop" if "top" in name else "mode:idle"])
+                app._force_disconnect("")
 
     def test_4_not_in_test_leaves_at_once(self) -> None:
         sim = self.connect(SimOrchestron("2.47.0"))
         self.assertEqual(sim.mode, CONTROL)
         self.assertEqual(self.leave(), "")
         self.assertEqual((app.state.connected, app.state.status), (False, "Disconnected"))
+
+
+class LeaveDialogTest(AppTest):
+    """The leave-TEST question over an open editor: only one dialog can be open, so the editor is
+    hidden meanwhile and must come back."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        dpg.create_context()
+        self.addCleanup(dpg.destroy_context)
+        app.build_layout()
+        self.addCleanup(lambda: (app._opening.clear(), app._covered.clear()))
+        self.frame = 0
+        patch = mock.patch.object(dpg, "get_frame_count", lambda: self.frame)
+        patch.start()
+        self.addCleanup(patch.stop)
+        dpg.configure_item("rule_editor", show=True)
+
+    def frames(self, n: int = 5) -> None:
+        for _ in range(n):
+            self.frame += 1
+            app._open_due()
+
+    def open(self) -> list[str]:
+        return [w for w in ("rule_editor", "leave_modal") if dpg.is_item_shown(w)]
+
+    def test_x_pressed_again(self) -> None:
+        for again in (0, 5):                                  # before the dialog opens, and after
+            with self.subTest(frames_between=again):
+                app._ask_leave("disconnect")
+                self.frames(again)
+                app._ask_leave("close")
+                self.frames()
+                self.assertEqual(self.open(), ["leave_modal"])
+                self.assertEqual(dpg.get_item_label("leave_idle"), "Go to IDLE and close")
+                app._leave_answer(app._leave_cancel)
+                self.frames()
+                self.assertEqual(self.open(), ["rule_editor"])
+
+    def test_x_pressed_while_the_editor_comes_back(self) -> None:
+        app._ask_leave("close")
+        self.frames()
+        app._leave_answer(app._leave_cancel)
+        app._ask_leave("close")
+        self.frames()
+        self.assertEqual(self.open(), ["leave_modal"])
+        app._leave_answer(app._leave_cancel)
+        self.frames()
+        self.assertEqual(self.open(), ["rule_editor"])
+
+    def test_a_refused_idle_asks_again_and_says_why(self) -> None:
+        app._ask_leave("close")
+        self.frames()
+        app._leave_answer(lambda _what: None)                 # Go to IDLE, which then fails
+        self.frames()
+        app._ask_leave("close", "Couldn't leave TEST: no reply")
+        self.frames()
+        self.assertEqual(self.open(), ["leave_modal"])
+        self.assertEqual((dpg.get_value("leave_why"), dpg.is_item_shown("leave_why")),
+                         ("Couldn't leave TEST: no reply", True))
+        app._leave_answer(app._leave_cancel)
+        self.frames()
+        self.assertEqual(self.open(), ["rule_editor"])
 
 
 class PinsAndNamesTest(AppTest):
@@ -270,6 +409,39 @@ class EventsTabTest(AppTest):
                 self.assertEqual(rule.when_modes, [word, "control"])
                 self.assertEqual(rule.actions, ["mode:manual"])        # kept, not turned into another
                 app._force_disconnect("")
+
+    def test_each_editor_button_has_its_own_help(self) -> None:
+        def items(parent: int) -> list[int]:
+            return [i for kids in dpg.get_item_children(parent).values() for i in kids]
+
+        def is_tip(item: int) -> bool:
+            return dpg.get_item_type(item).endswith("mvTooltip")
+
+        def helps(editor: str) -> dict[str, list[str]]:
+            """Button -> its help. A tooltip belongs to the item before it; what is in it (another
+            tooltip's text too) shows with it."""
+            out: dict[str, list[str]] = {}
+
+            def texts(item: int) -> list[str]:
+                return [t for i in items(item) for t in ([dpg.get_value(i)] if not items(i) else texts(i))]
+
+            def walk(parent: int) -> None:
+                before = ""
+                for i in items(parent):
+                    if is_tip(i):
+                        out.setdefault(before, []).extend(texts(i))
+                    else:
+                        before = dpg.get_item_label(i) or ""
+                        walk(i)
+            walk(dpg.get_alias_id(editor))
+            return out
+
+        for editor, test_now in (("rule_editor", "Runs the actions on the robot now"), ("act_editor", "Runs the action (or"),
+                                 ("mod_editor", ""), ("btn_editor", ""), ("raw_editor", "")):
+            with self.subTest(editor=editor):              # each covers the banner's Stop: it has its own
+                got = helps(editor)
+                self.assertEqual([t.startswith(test_now) for t in got.get("Test now", [])], [True] if test_now else [], got)
+                self.assertEqual(got.get("Stop"), ["Stops everything on the robot now (action: stop)"])
 
     def test_8_an_old_file_opened_offline(self) -> None:
         self.connect(SimOrchestron("2.47.0"))

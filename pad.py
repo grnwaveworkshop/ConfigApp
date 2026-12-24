@@ -206,6 +206,10 @@ class PadRunner:
         if join and t is not None and t is not threading.current_thread():
             t.join(timeout=2.0)
 
+    def wanted(self) -> bool:
+        """False once stop() was called: an action that still waits for the link then isn't sent."""
+        return not self._cancel.is_set()
+
     def busy(self) -> bool:
         t = self._thread
         return t is not None and t.is_alive()

@@ -27,7 +27,12 @@ serves its USB serial as raw TCP on port 2323), category letter
 <KW>          -> <KW,1|0>                   write config to SD (config.ini)
 <KL>          -> <KL,1>                     reload config from SD
 <KT>          -> <KT,ms,mode,mask,...>      one telemetry snapshot
-<KR##>        -> <KR##,mask> then <KT,...>  stream at ## Hz (0=stop)
+<KR##[,mask]> -> <KR##,mask> then <KT,...>  stream at ## Hz (0=stop); mask = the telemetry groups to send
+<KM>          -> <KM,1|0>                   is MTP on (the SD card on USB); <KM1> / <KM0> switch it on / off
+<KA>          -> <KA,count>                 number of actions (Orchestron 2.27.2+, BallBot, CanBench, RX-80B)
+<KA##>        -> <KA##,group,label,command> one of them, for the Actions tab
+<KA,command>  -> <KA,1|0,message>           run one, listed or not: rec:toggle, seq:wave, mode:auto, stop ...
+<KE##,code[,why]>                           instead of a reply: 1 no such key or message, 2 value refused
 ```
 
 BallBot 0.7.9+ adds text keys: settings whose value is a name, not a number (`ctrl.policy.file`,
@@ -78,6 +83,7 @@ Orchestron 2.31.0+ adds, for the Events tab:
 <KFW,hex>             -> <KFW,received>              28 bytes a chunk (inbound frames <= 63 chars);
                                                      61 and 127 from 2.47.0 on
 <KFC,crc32>           -> <KFC,size>                  CRC matches: written, old file kept as .bak
+<KFX>                 -> <KFX>                       drop an unfinished upload
 <KU> / <KUR>          -> <KU,rules,problems>         last load's report (<KUR> reloads first)
 <KU##>                -> <KU##,line,text>            problem ##
 <KV1> / <KV0>         -> <KV1> / <KV0>, then <KV,line> each time a rule fires (routed like telemetry)
@@ -118,8 +124,12 @@ full reference is CanBench `docs/PROTOCOL.md`:
 <KJD,mask>            -> <KJD,enabledMask>      torque off (CanBench 0.5.0+: a soft release first)
 <KJL>                 -> <KJL,tables,blocked,status>  jointlimits.ini as loaded (CanBench 0.6.0+)
 <KFR/KFO/KFW/KFC/KFX> files on the SD card, as Orchestron (CanBench 0.6.0+: jointlimits.ini)
-<KJX>                 -> <KJX,1[,message]>      e-stop (CanBench 0.9.2+: hold; a later press lowers)
+<KJX>                 -> <KJX,1[,message]>      e-stop (CanBench 0.9.2+: hold with torque on; a press
+                                                0.3 s or more later lowers; <KA,clear> ends it)
 <KJZ,#>               -> <KJZ,#,zero> | <KE0,2> this angle becomes 0 deg
+<KJR>                 -> <KJR,recState,frames,ms,recFile,playState,playName,playMs,playDurMs,playMask,
+                          logState,logRows,logFile[,playMsg]>   the board's recorder, player and logger (0.7.0+)
+<KJA>                 -> <KJA,state,style,mask,ms,amount,pace,msg>   AUTO on the board (0.9.0+)
 ```
 
 A robot that answers `<KJ>` gets the Joints tab (`JointLink.attach()` decides on connect).
@@ -140,7 +150,10 @@ The firmware's `docs/UNIFIED_LINK.md` is the reference. What the app does with i
   every action in the robot's words on the way out; pins and files are never rewritten on the PC.
 - **TEST** (`TEST_MODE`): the radio can't stop the droid, and it stays in TEST when the link goes. The
   banner's Stop and IDLE run on their own thread (`action_now()`), so a job in the queue doesn't hold them
-  up. The mode is read before disconnecting; only a robot that says it left TEST is let go.
+  up, and they end what was asked for earlier: a queued action or a Pad button's next one carries a
+  `wanted()`, asked inside the request lock just before the bytes go out (`Protocol.request()`, `NotSent`).
+  A modal window covers the banner, so each has its own Stop. The mode is read before disconnecting; only
+  a robot that says it left TEST is let go. No answer from one last heard in TEST: read again, then ask anyway.
 - **Status**: telemetry group `0x40000`, always streamed. Firmware up to 2.46.0 keeps the lowest 8 bits of
   a mask, so it is never asked for more.
 - **Frame length**: `Protocol.frame_max` (127, or the profile's `FRAME_MAX`, 63 for older Orchestrons; None
@@ -157,11 +170,11 @@ The firmware's `docs/UNIFIED_LINK.md` is the reference. What the app does with i
 | `protocol.py` | Request/reply correlation + telemetry routing on top of a transport; everything not `<K...>` to the console handler. A `<KN##>` / `<KG##>` / `<KS##>` / `<KD##>` reply about another key than the one asked is a late one and is dropped. `request_apart()` (for `<KL>`, which CanBench answers only after its joints let go) waits for its reply by tag without holding up other requests, so an E-STOP goes out meanwhile |
 | `console.py` | `ConsoleLog`: the console text as lines (thread-safe, last 3000), with the app's own link lines |
 | `terminal_page.py` | The Terminal tab (`--terminal`): the log, following the newest line; Clear, Copy all, Save |
-| `client.py` | `RobotClient` - high-level get/set/save/reload/stream API |
+| `client.py` | `RobotClient` - high-level API: settings, telemetry (`snapshot()`: one frame, for the caller only), actions, text keys, card files, joints; `who` = what `<KP>` said |
 | `models.py` | `ParamInfo`, `TextInfo`, `TelemetryFrame` - reads scale/telemetry layout from `profiles.active` |
 | `pages.py` | Turns the flat param list into nav pages, purely from key-prefix structure |
-| `profiles/` | Per-robot telemetry layout + scale table + signature keys + optional Dashboard spec (see below) |
-| `app.py` | Dear PyGui desktop UI |
+| `profiles/` | Per-robot telemetry layout + scale table + signature keys + optional Dashboard spec (see below); `identity.py` reads `<KP>`, `orchestron1.py` is Orchestron 2.47.0+ |
+| `app.py` | Dear PyGui desktop UI: the window, connecting, the Config, Dashboard and Actions tabs, the TEST banner; the other tabs have a file each |
 | `cli.py` | Headless REPL for scripting/smoke tests |
 | `eventsini.py` | Orchestron's `events.ini` as an editable, round-trip-safe document (no UI, no I/O): rules (incl. named-button triggers and `cycle()`), buttons, modifiers, presets, activities, and the firmware's checks |
 | `events_page.py` | The Events tab: rule / button / modifier / activity editors, Learn and Capture, live inputs and button lights, fired markers, move up/down, robot load/save |
@@ -175,11 +188,15 @@ The firmware's `docs/UNIFIED_LINK.md` is the reference. What the app does with i
 | `webbridge.py` | `WebBridge`: HTTP on 127.0.0.1 (ThreadingHTTPServer). Serves a page at `/` and `web/bridge.html` at `/test`, and the `/api/*` calls on the shared `JointLink`. Other web origins get 403 unless allowed. `read_only`: only state, disable and e-stop. `/api/state` adds a `bridge` block (version, readOnly, targetHz, targetsSent, keepalivesSent) |
 | `bridge.py` | The web bridge without the GUI: `--port COMx`, `--sim`, `--list`, `--http PORT`, `--page`, `--allow-origin`, `--read-only`, `--save-ini FILE` (the robot's settings + `sim.jN.pos`), `--sim-ini FILE` |
 | `sim_canbench.py` | `SimCanBench`: a `Transport` that answers like CanBench (six simulated joints), keys read from `../CanBench/src/ConfigParams.def`; `load_ini()` takes a config.ini's settings and start angles; a pretend SD card for `<KF…>` and `jointlimits.ini` (0.23.0); the board's recorder, player (follow law as CanBench 0.9.4, lead-in, arrive at the end, `sequences.ini` by the board's rules), logger, `<KJR>`, `<KFL>` and the torque-on refusals (0.24.0) |
+| `drive_page.py` | The Drive tab (CanBench 0.8.0+): bench mode, `drive:vel` at 10 Hz only while a button or key is held, one stop on release |
+| `sim_rx80b.py` | `SimRx80b`: the same for RX-80B 2.10.0 (Bob, ten joints), for `bridge.py --sim rx80b` and the tests |
+| `web/bridge.html` | The bridge's built-in test page: a slider per joint, E-STOP (also Esc) |
+| `version.py` | The app's version, the only place it is written |
 | `sim_orchestron.py` | `SimOrchestron("2.46.0")` / `("2.47.0")`: a `Transport` that answers like that firmware (settings, actions, modes and status, joint names, `events.ini` upload and its check of modes and settings, frame limits); `who=` for another format, name or feature set. Settings from `../Orchestron-unified/src/ConfigParams.def` if it is there |
 | `compat.py` | Words that mean the same on older and newer firmware: `mode:manual` / `mode:test`, `servo.*` / `joint.*` |
 | `envelope.py` | Coupled limits: `jointlimits.ini` parse / format, `learn()` from recorded poses, `apply()` the per-tick rule (the reference for CanBench `src/JointLimits.cpp`) |
 | `limits_page.py` | The Limits tab: record, learn, map, send / read `jointlimits.ini` |
-| `tests/` | `py -m unittest discover tests`: the events.ini model, file commands, text keys and the console text against simulated robots; `test_takeproc` (curves, smoothing, simplify, joining, the ini and JSON round trips), `test_board_takes` (record, play, sequences, the log on the simulated board), `test_board_panel` (the Board rows without a window), `test_orchestron` and `test_orchestron_app` (2.46.0 and 2.47.0, and that the other robots come up as before) |
+| `tests/` | `py -m unittest discover tests`: the events.ini model, file commands, text keys and the console text against simulated robots; `test_takeproc` (curves, smoothing, simplify, joining, the ini and JSON round trips), `test_board_takes` (record, play, sequences, the log on the simulated board), `test_board_panel` (the Board rows without a window), `test_orchestron` and `test_orchestron_app` (2.46.0 and 2.47.0, and that the other robots come up as before), `test_canbench` and `test_rx80b` (joints and the web bridge), `test_wifi` (the Wi-Fi link and late replies). The bridge tests use web port 18765, so don't run `test_canbench` twice at the same time |
 
 ## Config paging is fully generic
 
@@ -201,15 +218,18 @@ layout differs per robot. `profiles/<robot>.py` defines, per robot:
 
 - `NAME` - display name
 - `SIGNATURE_PREFIXES` - key prefixes unique to that robot (e.g. `hero`/`lift`
-  for RX-80B, `stormtrooper` for Orchestron, `balance`/`velocity`/... for T4-IMU)
+  for RX-80B, `stormtrooper`/`fx`/`react` for Orchestron, `balance`/`velocity`/... for T4-IMU)
 - `SCALE` - display divisor per key (raw wire value / divisor = human value). **Fallback only**: a
   firmware that sends `scale` in `<KN>` (BallBot v0.6.83+) is authoritative, so the table is only
   used for firmware that doesn't yet. Goal: every firmware sends it and these tables go away.
 - `TELEMETRY_GROUPS` - `(name, bitmask, [field names])` matching the
   firmware's `kTele*` enum and `EmitTelemetry()` field order
 - `TELEMETRY_MASK_IMPLEMENTED` - which groups the firmware actually emits
-- `MODE_NAMES` - operating mode code -> name (all three currently share the
-  same `OPMODE_IDLE/MANUAL/CONTROL/AUTO` = 0/1/2/3 convention)
+- `MODE_NAMES` - operating mode code -> name. Per robot, because they differ: RX-80B and Orchestron
+  up to 2.46.0 have 0-3 IDLE / MANUAL / CONTROL / AUTO, Orchestron 2.47.0+ has TEST for 1 and
+  AUTONOMOUS for 4, T4-IMU has SAFE / LOOP-ON / ARMED / E-STOP / TILT, and CanBench nine of its own
+- optional: `DASHBOARD` (panels and plots), `DASHBOARD_CONTROLS` (the first pinned buttons),
+  `TELEMETRY_MIN_FW` (groups older firmware doesn't send); `profiles/__init__.py` describes them
 
 After the `<KC>`/`<KN##>` param sweep, `client.py`'s `refresh_params()` calls
 `profiles.detect()`. Firmware that says who it is in `<KP>` is chosen by that (link format 1 above;
@@ -233,13 +253,18 @@ thread - Dear PyGui widget calls aren't thread-safe. Slider/input edits are
 debounced (120 ms) before being sent, so dragging a slider doesn't flood the
 link with a `<KS...>` command per frame.
 
-Joints add three more threads, all going through the same `RobotClient`, whose requests the
+Stop and IDLE in the TEST banner don't use that queue: each runs on a short-lived thread, so it goes
+out at once, between two pieces of an upload.
+
+The other tabs have threads of their own, all going through the same `RobotClient`, whose requests the
 `Protocol` lock serialises:
 
 - `JointLink`'s target sender: slider and bridge targets overwrite one pending set, and the thread
-  sends the latest at most 25 times a second (`TARGET_HZ`).
-- The Joints tab's buttons run each command on a short-lived thread, so a robot that doesn't answer
-  can't freeze the render loop.
+  sends the latest at most 25 times a second (`TARGET_HZ`). While a joint is enabled it sends the last
+  pose again every 0.2 s: CanBench holds where it is when targets stop for 0.5 s.
+- The Joints and Limits tabs' buttons run each command on a short-lived thread, so a robot that doesn't
+  answer can't freeze the render loop. The Board rows and the Pad do the same for their card jobs.
+- `PadRunner` runs one Pad button's actions on a thread. The Drive tab has one thread for its commands.
 - `WebBridge` serves each HTTP request on its own thread (ThreadingHTTPServer).
 - `TakePlayer` plays a take on its own thread. It sets targets through `JointLink`, raising
   `target_hz` to 50 while it plays. `TakeRecorder` runs inside the telemetry callback (a list
@@ -247,4 +272,4 @@ Joints add three more threads, all going through the same `RobotClient`, whose r
   `loop.pollHz` to 100, then puts both back.
 
 The GUI and the bridge share one `JointLink`, so both show the same state. On exit the app stops
-the bridge and disables the joints.
+the bridge and disables the joints. While an Orchestron is in TEST, it asks before closing.

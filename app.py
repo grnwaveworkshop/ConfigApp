@@ -1,7 +1,7 @@
 """Droid config app - Dear PyGui desktop UI over the <K...> serial protocol.
-Works against any Droid in the family (RX-80B, Orchestron, T4-IMU) - the
-connected Droid's profile (telemetry layout + scale table) is auto-detected
-after the param sweep, see profiles/__init__.py.
+Works against any Droid in the family (RX-80B, Orchestron, T4-IMU, CanBench) -
+the connected Droid's profile (telemetry layout + scale table) is auto-detected
+on connecting, see profiles/__init__.py.
 
     py app.py
     py app.py --terminal     # adds a Terminal tab: what the robot prints on its console
@@ -69,7 +69,7 @@ from client import RobotClient                                           # noqa:
 from joint_link import JointLink                                         # noqa: E402
 from models import TelemetryFrame, TextInfo, scale_for_key               # noqa: E402
 from profiles.identity import FEAT_EVENTS, FEAT_TEXTS                     # noqa: E402
-from protocol import ProtocolError                                       # noqa: E402
+from protocol import NotSent, ProtocolError                              # noqa: E402
 from transport import (HM10_DEFAULT_NAME, TCP_DEFAULT_HOST, BleTransport,  # noqa: E402
                        SerialTransport, TcpTransport, TransportError)
 from version import __version__                                          # noqa: E402
@@ -147,6 +147,7 @@ class AppState:
         self.mode_poll_due = 0.0
         self.notice = ""                       # why only the settings pages show ("" = they don't)
         self.leave_ask = ""                    # "disconnect" / "close": ask to leave TEST first
+        self.leave_why = ""                    # what the question adds: no answer, IDLE refused
         self.close_now = False                 # the render loop should end the app
 
 
@@ -637,18 +638,31 @@ def _test_note() -> str:
 def _job_leave(what: str) -> None:
     """Disconnect, or close the app: at once, unless the robot is in TEST, then the render loop asks."""
     def run() -> None:
-        if link_is_up():
+        why = ""
+        for last in (False, True):
+            if not link_is_up():
+                break
             try:
                 _read_mode()
-            except ProtocolError:
-                pass                 # no answer: nothing to ask it, so go, and say where it was
-            else:
-                if in_test():
-                    with state.lock:
-                        state.leave_ask = what
-                    return
-        _leave(what)
+                break
+            except ProtocolError as e:
+                if not in_test():
+                    break            # not in TEST when last heard: nothing to ask, so go
+                if last:             # a stalled link may come back, so don't leave it there unasked
+                    why = f"The droid isn't answering ({e}). It was in TEST when last heard."
+                else:
+                    set_status("The droid was in TEST and isn't answering: asking again ...")
+        if link_is_up() and in_test():
+            _ask_to_leave(what, why)
+        else:
+            _leave(what)
     io_q.put(run)
+
+
+def _ask_to_leave(what: str, why: str) -> None:
+    """The render loop opens the dialog."""
+    with state.lock:
+        state.leave_ask, state.leave_why = what, why
 
 
 def _leave(what: str) -> None:
@@ -662,7 +676,10 @@ def job_disconnect() -> None:
 
 
 def job_leave_test(what: str) -> None:
-    """The dialog's "Go to IDLE": only a robot that says it left TEST is let go."""
+    """The dialog's "Go to IDLE": only a robot that says it left TEST is let go. Else the dialog
+    comes back and says why."""
+    _drop_actions()
+
     def run() -> None:
         why = ""
         if link_is_up():
@@ -674,6 +691,7 @@ def job_leave_test(what: str) -> None:
                 why = str(e)
         if why:
             set_status(f"Still connected: couldn't leave TEST - {why}")
+            _ask_to_leave(what, f"Couldn't leave TEST: {why}")
             return
         _leave(what)
     io_q.put(run)
@@ -826,22 +844,43 @@ def job_mtp_toggle() -> None:
 
 def job_action(command: str) -> None:
     """Run one action on the robot (<KA,command>) - same vocabulary as its events.ini."""
-    io_q.put(lambda: _action(command))
+    wanted = _until_stop()
+    io_q.put(lambda: _action(command, wanted))
+
+
+_stops = 0           # counts Stop and IDLE: an action asked for before one isn't sent after it
+
+
+def _until_stop():
+    """run_action()'s wanted for an action asked for now: True until the next Stop or IDLE."""
+    asked = _stops
+    return lambda: asked == _stops
+
+
+def _drop_actions() -> None:
+    """What was asked for and hasn't gone out yet, queued or later in a Pad button's row, never does."""
+    global _stops
+    _stops += 1
+    pad_page.cancel()
 
 
 def action_now(command: str) -> None:
-    """The same at once, past whatever is queued (an events.ini upload takes seconds): Stop and
-    IDLE while the droid is in TEST."""
+    """The same at once, past whatever is queued (an events.ini upload takes seconds), and instead
+    of the actions that still wait: Stop and IDLE while the droid is in TEST."""
+    _drop_actions()
     threading.Thread(target=_action, args=(command,), daemon=True).start()
 
 
-def _action(command: str) -> None:
+def _action(command: str, wanted=None) -> None:
     b = bot
     if b is None or not b.is_open:
         return
     command = b.command_for(command)           # as sent: a pinned mode:manual may be mode:test
     try:
-        ok, msg = b.run_action(command)
+        ok, msg = b.run_action(command, wanted)
+    except NotSent as e:
+        set_status(f"{command}: {e}")          # beside Stop's own answer, not over it
+        return
     except ProtocolError as e:
         set_confirm(f"✗ {command}: {e}")
         return
@@ -1602,13 +1641,17 @@ def build_layout() -> None:
                 dpg.configure_item("reboot_modal", show=False), job_reboot()))
             dpg.add_button(label="Cancel", width=100,
                            callback=lambda: dpg.configure_item("reboot_modal", show=False))
-
+            # In TEST only: this window covers the banner's Stop
+            dpg.add_button(label="Stop", tag="reboot_stop", width=100, show=False,
+                           callback=lambda: action_now("stop"))
+            dpg.bind_item_theme("reboot_stop", "theme_recording")
 
     # Disconnecting or closing while the droid is in TEST
     with dpg.window(label="The droid is in TEST", tag="leave_modal", modal=True, show=False,
-                    no_resize=True, no_close=True, width=440):
+                    no_resize=True, no_close=True, autosize=True):
         dpg.add_text("In TEST the radio is off and can't stop the droid, and without this link nothing can. "
                      "It stays in TEST until it is told otherwise.", wrap=410)
+        dpg.add_text("", tag="leave_why", wrap=410, color=(220, 120, 120), show=False)
         dpg.add_button(label="Go to IDLE", tag="leave_idle", width=410,
                        callback=lambda: _leave_answer(job_leave_test))
         dpg.add_button(label="Stay in TEST", tag="leave_stay", width=410,
@@ -1620,7 +1663,7 @@ def build_layout() -> None:
 
 _leave_what = ""             # what the open leave_modal is about
 _opening: list[tuple[int, int | str]] = []     # (at this frame, the dialog to open)
-_covered: list[int] = []     # the dialog that was open (a rule being edited): back on Cancel
+_covered: list[int | str] = []     # the dialog that was open (a rule being edited): back on Cancel
 
 
 def _open_soon(dialogs) -> None:
@@ -1633,17 +1676,25 @@ def _open_due() -> None:
         dpg.configure_item(_opening.pop(0)[1], show=True)
 
 
-def _ask_leave(what: str) -> None:
+def _ask_leave(what: str, why: str = "") -> None:
+    """Open leave_modal. Asked again while it is open (the X pressed twice) or after an answer that
+    failed, what it covers stays covered: only Cancel empties that."""
     global _leave_what
     _leave_what = what
     verb = "close" if what == "close" else "disconnect"
     dpg.configure_item("leave_idle", label=f"Go to IDLE and {verb}")
     dpg.configure_item("leave_stay", label=f"Stay in TEST and {verb}")
+    dpg.set_value("leave_why", why)
+    dpg.configure_item("leave_why", show=bool(why))
+    if dpg.is_item_shown("leave_modal") or any(w == "leave_modal" for _at, w in _opening):
+        return
     # Only one dialog can be open at a time: a second one wouldn't show at all
-    _covered[:] = [w for w in dpg.get_windows() if dpg.get_item_alias(w) != "leave_modal"
-                   and dpg.get_item_configuration(w).get("modal") and dpg.is_item_shown(w)]
-    for w in _covered:
-        dpg.configure_item(w, show=False)
+    _covered.extend(w for _at, w in _opening)      # about to come back after a Cancel
+    _opening.clear()
+    for w in dpg.get_windows():
+        if dpg.get_item_configuration(w).get("modal") and dpg.is_item_shown(w):
+            dpg.configure_item(w, show=False)
+            _covered.append(w)
     _open_soon(["leave_modal"])
 
 
@@ -1654,6 +1705,7 @@ def _leave_answer(do) -> None:
 
 def _leave_cancel(_what: str) -> None:
     _open_soon(_covered)
+    _covered.clear()
 
 
 def _on_close() -> None:
@@ -1670,14 +1722,20 @@ def tabs_shown(connected: bool, notice: str) -> dict[str, bool]:
     return {"tab_dash": full, "tab_actions": full, "tab_pad": events, "tab_events": events}
 
 
-def _pad_action(command: str) -> tuple[bool, str]:
+def _pad_action(command: str, wanted=pad_page.step_wanted) -> tuple[bool, str]:
     """The Pad's actions (its own thread): through the joint link on a robot with joints, so a
     keep-alive pose can't land after a seq:; else straight to the robot."""
     if LINK.attached:
         return LINK.action(command)
     if not link_is_up():
         return False, "not connected"
-    return bot.run_action(command)
+    return bot.run_action(command, wanted)
+
+
+def _pad_stop() -> tuple[bool, str]:
+    """The Pad's Stop: like the banner's, instead of what still waits."""
+    _drop_actions()
+    return _pad_action("stop", None)
 
 
 def _pad_play_state() -> int | None:
@@ -1731,11 +1789,12 @@ def main(argv: list[str] | None = None) -> int:
     events_page.init(io_put=io_q.put, get_bot=lambda: bot if link_is_up() else None,
                      set_status=set_status, param_keys=lambda: [p.key for p in state.params],
                      on_saved=job_refresh_actions,   # rules name the sequences the Actions tab lists
-                     joint_names=joint_names, stop_now=lambda: action_now("stop"))
+                     joint_names=joint_names, stop_now=lambda: action_now("stop"),
+                     until_stop=_until_stop)
     joints_page.init(LINK, bridge_text=_bridge_text)
     limits_page.init(LINK, recorder=lambda: joints_page.S.recorder)   # one take recorder for both tabs
     drive_page.init(LINK)
-    pad_page.init(_pad_action, _pad_play_state, _pad_snapshot, _pad_write_card, _pad_torque_on)
+    pad_page.init(_pad_action, _pad_play_state, _pad_snapshot, _pad_write_card, _pad_torque_on, _pad_stop)
     if args.bridge:
         from bridge import DEFAULT_PAGE
         from webbridge import WebBridge
@@ -1785,6 +1844,7 @@ def main(argv: list[str] | None = None) -> int:
             test = connected and in_test()
             mode, droid_status = state.mode, state.droid_status
             ask, state.leave_ask = state.leave_ask, ""
+            ask_why = state.leave_why
             close_now = state.close_now
         if close_now:
             dpg.stop_dearpygui()
@@ -1792,9 +1852,10 @@ def main(argv: list[str] | None = None) -> int:
             held_open = test
             dpg.configure_viewport(title, disable_close=test)
         if ask:
-            _ask_leave(ask)
+            _ask_leave(ask, ask_why)
         _open_due()
         dpg.configure_item("test_banner", show=test)
+        dpg.configure_item("reboot_stop", show=test)
         dpg.set_value("notice_text", notice)
         dpg.configure_item("notice_text", show=bool(notice))
         for tag, show in tabs_shown(connected, notice).items():

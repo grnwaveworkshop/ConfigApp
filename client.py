@@ -1,5 +1,5 @@
 """Generic robot client over the <K...> protocol - works against RX-80B,
-Orchestron, or T4-IMU without knowing which in advance.
+Orchestron, T4-IMU or CanBench without knowing which in advance.
 
     bot = RobotClient(SerialTransport("COM5"))
     bot.open(); bot.ping()
@@ -193,14 +193,14 @@ class RobotClient:
         servo.* settings are joint.*. A pin or a Pad button may hold either."""
         return compat.command_for(command.strip(), getattr(profiles.active, "MODE_WORD", None), self.params)
 
-    def run_action(self, command: str) -> tuple[bool, str]:
-        """<KA,command> - run one action, in the robot's buttons.ini vocabulary
+    def run_action(self, command: str, wanted: Callable[[], bool] | None = None) -> tuple[bool, str]:
+        """<KA,command> - run one action, in the robot's events.ini vocabulary
         ("rec:toggle", "seq:wave", "mode:control", "stop", "wavA:12" ...).
-        Returns (ok, message), e.g. (True, "REC 0:00 / 10:00")."""
+        Returns (ok, message), e.g. (True, "REC 0:00 / 10:00"). wanted: see Protocol.request()."""
         command = self.command_for(command)
         if not command or any(c in command for c in "<>"):
             raise ProtocolError("an action can't be empty or contain < >")
-        tag, args = split_frame(self.proto.request(f"{CATEGORY}A,{command}", timeout=3.0))
+        tag, args = split_frame(self.proto.request(f"{CATEGORY}A,{command}", timeout=3.0, wanted=wanted))
         if tag != CATEGORY + "A" or not args:
             raise ProtocolError(f"action not supported by this firmware: {tag},{args}")
         return args[0] == "1", ",".join(args[1:]).strip()

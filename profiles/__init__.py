@@ -8,8 +8,9 @@ that actually differs per robot is:
   - the telemetry field layout baked into each firmware's EmitTelemetry()
     (TELEMETRY_GROUPS / TELEMETRY_MASK_IMPLEMENTED)
   - operating mode names (MODE_NAMES) - the 0..3 IDLE/MANUAL/CONTROL/AUTO
-    convention is only a default; T4-IMU genuinely diverges (0=SAFE 1=LOOP-ON
-    2=ARMED 3=E-STOP 4=TILT), which is exactly why this is per-profile
+    convention is only a default; T4-IMU (0=SAFE 1=LOOP-ON 2=ARMED 3=E-STOP
+    4=TILT), CanBench and Orchestron 2.47.0+ (1=TEST 4=AUTONOMOUS) differ,
+    which is exactly why this is per-profile
   - an OPTIONAL richer Dashboard layout (DASHBOARD). Without it a profile gets
     the generic flat "key: value" grid, which is still the right answer for a
     Droid nobody has curated yet. With it you get titled panels and rolling

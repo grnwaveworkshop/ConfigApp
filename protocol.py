@@ -10,7 +10,7 @@ and the query replies it echoes there (<QPA1> when WAV A starts). That goes to t
 console handler (the Terminal tab), never to request(): a <QPA1> arriving while
 a request waits would otherwise be taken as its reply.
 
-Shared across the whole robot family - RX-80B, Orchestron, T4-IMU all speak
+Shared across the whole robot family - RX-80B, Orchestron, T4-IMU, CanBench all speak
 this same protocol under the same category letter (see profiles/ for what
 differs: telemetry field layout and scale table per project).
 """
@@ -20,6 +20,7 @@ import queue
 import re
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 
 from framing import FRAME, FrameReader
@@ -45,6 +46,10 @@ class ProtocolError(Exception):
     """A <KE##,code> error reply, or a malformed/missing reply."""
 
 
+class NotSent(ProtocolError):
+    """request(wanted=...): it wasn't wanted any more when its turn came, so it never went out."""
+
+
 def is_protocol_frame(frame: str) -> bool:
     """A <K...> reply, telemetry or notice: the category letter, then a capital (KP, KT, KE).
     "<K...>" in a help text and the other sets' frames (QPA1) are not."""
@@ -67,7 +72,7 @@ class Protocol:
         # never answers request(), not even late
         self._apart: dict[str, "queue.Queue[str]"] = {}
         self._apart_tags: set[str] = set()
-        self._tele_box: "queue.Queue[str] | None" = None    # request_telemetry() waiting for a frame
+        self._tele_boxes: "deque[queue.Queue[str]]" = deque()   # request_telemetry() calls, oldest first
         # The longest frame the robot reads, None = not known. RobotClient sets it: a longer one is
         # ignored without a reply, so it isn't sent at all
         self.frame_max: int | None = None
@@ -105,7 +110,10 @@ class Protocol:
                 continue
             self._eol_left = _FRAME_EOL
             if frame.startswith(_TELEMETRY_TAG):
-                box, self._tele_box = self._tele_box, None
+                try:
+                    box = self._tele_boxes.popleft()
+                except IndexError:
+                    box = None
                 if box is not None:
                     box.put(frame)
                 elif self._on_telemetry:
@@ -139,28 +147,32 @@ class Protocol:
             raise ProtocolError(str(e)) from e
 
     def request_telemetry(self, timeout: float = 1.5) -> str:
-        """<KT> and the next telemetry frame, which then doesn't go to the telemetry handler."""
+        """<KT> and the next telemetry frame, which then doesn't go to the telemetry handler. Several
+        threads may ask at once: the first frame is the first one's, and so on."""
         timeout = max(timeout, self.t.reply_timeout)
         if not self.t.is_open:
             raise ProtocolError("link is down")
         box: "queue.Queue[str]" = queue.Queue()
-        with self._lock:                 # the write only: other requests go out meanwhile
-            self._tele_box = box
-            self._write(_TELEMETRY_TAG)
         try:
+            with self._lock:             # the write only: other requests go out meanwhile
+                self._tele_boxes.append(box)
+                self._write(_TELEMETRY_TAG)
             return box.get(timeout=timeout)
         except queue.Empty as e:
             raise ProtocolError(f"no reply to <{_TELEMETRY_TAG}>") from e
         finally:
-            if self._tele_box is box:
-                self._tele_box = None
+            try:
+                self._tele_boxes.remove(box)
+            except ValueError:
+                pass                     # it got its frame
 
-    def request(self, body: str, timeout: float = 1.5) -> str:
+    def request(self, body: str, timeout: float = 1.5, wanted: Callable[[], bool] | None = None) -> str:
         """Send <body> and return its reply: the next non-telemetry frame that isn't about
         another key. A reply that comes after its request gave up (a Wi-Fi stall) would
         otherwise answer the next request, and one key's id would get another key's name.
 
-        timeout is raised to the transport's reply_timeout."""
+        timeout is raised to the transport's reply_timeout. wanted() is asked just before the
+        bytes go out, after any wait for other requests: False = NotSent is raised instead."""
         timeout = max(timeout, self.t.reply_timeout)
         asked = split_frame(body)[0]
         about_key = _KEY_REPLY.fullmatch(asked) is not None
@@ -170,6 +182,8 @@ class Protocol:
         if not self.t.is_open:
             raise ProtocolError("link is down")
         with self._lock:
+            if wanted is not None and not wanted():
+                raise NotSent("not sent, Stop or IDLE came first")
             while not self._resp.empty():  # drop stale replies
                 self._resp.get_nowait()
             self._write(body)

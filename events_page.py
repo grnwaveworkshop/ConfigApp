@@ -100,6 +100,7 @@ _param_keys: Callable[[], list[str]] = lambda: []
 _on_saved: Callable[[], None] = lambda: None
 _joint_names: Callable[[], dict[str, str]] = lambda: {}
 _stop_now: Callable[[], None] = lambda: None
+_until_stop: Callable[[], Callable[[], bool] | None] = lambda: None
 
 # Editor state (main thread only)
 _edit_line: int | None = None       # line being edited, None = a new rule
@@ -109,12 +110,14 @@ _cycle_next: dict[str, int] = {}    # Test on a cycle(...): the item it runs nex
 _btn_rows: list[tuple[int, str, ev.Condition | None]] = []
 
 
-def init(io_put, get_bot, set_status, param_keys, on_saved, joint_names=dict, stop_now=lambda: None) -> None:
+def init(io_put, get_bot, set_status, param_keys, on_saved, joint_names=dict, stop_now=lambda: None,
+         until_stop=lambda: None) -> None:
     """joint_names() -> {"s1": "jaw"}: shown beside the servos to tick (2.47.0+). stop_now(): the
-    robot's stop action at once, not behind the jobs in the queue."""
-    global _io_put, _get_bot, _set_status, _param_keys, _on_saved, _joint_names, _stop_now
+    robot's stop action at once, not behind the jobs in the queue. until_stop() -> run_action()'s
+    wanted, for an action asked for now: no longer once Stop is pressed."""
+    global _io_put, _get_bot, _set_status, _param_keys, _on_saved, _joint_names, _stop_now, _until_stop
     _io_put, _get_bot, _set_status, _param_keys, _on_saved = io_put, get_bot, set_status, param_keys, on_saved
-    _joint_names, _stop_now = joint_names, stop_now
+    _joint_names, _stop_now, _until_stop = joint_names, stop_now, until_stop
 
 
 # --------------------------------------------------------------------------- #
@@ -251,6 +254,7 @@ def job_test(actions: list[str]) -> None:
             _cycle_next[a] = i + 1
             a = items[i]
         todo.append(a)
+    wanted = _until_stop()
 
     def run() -> None:
         bot = _bot()
@@ -259,7 +263,7 @@ def job_test(actions: list[str]) -> None:
         out = []
         for a in todo:
             try:
-                ok, msg = bot.run_action(a)
+                ok, msg = bot.run_action(a, wanted)
                 out.append(f"{a}: {msg}" if ok else f"{a}: FAILED {msg}")
             except ProtocolError as e:
                 out.append(f"{a}: {e}")
@@ -686,7 +690,7 @@ def _rule_test() -> None:
 
 
 def _stop_button() -> None:
-    """Beside Test now: while this window is open the app's other buttons can't be pressed, and in
+    """In every editor: while its window is open the app's other buttons can't be pressed, and in
     TEST the radio can't stop the droid."""
     dpg.add_button(label="Stop", width=70, callback=lambda: _stop_now())
     with dpg.tooltip(dpg.last_item()):
@@ -764,10 +768,10 @@ def _build_rule_editor() -> None:
         with dpg.group(horizontal=True):
             dpg.add_button(label="OK", width=100, callback=_rule_ok)
             dpg.add_button(label="Test now", width=100, callback=_rule_test, tag="re_test")
-            _stop_button()
             with dpg.tooltip(dpg.last_item()):
                 dpg.add_text("Runs the actions on the robot now (the rule isn't saved).\n"
                              "A cycle runs its next action, each Test the next one.")
+            _stop_button()
             dpg.add_button(label="Cancel", width=100,
                            callback=lambda: (_learn_stop(), dpg.configure_item("rule_editor", show=False)))
 
@@ -828,6 +832,7 @@ def _build_named_editor(p: str, title: str, intro: str, held: str) -> None:
         dpg.add_text("", tag=f"{p}_err", color=COL_BAD, wrap=520)
         with dpg.group(horizontal=True):
             dpg.add_button(label="OK", width=100, callback=lambda: _named_ok(p))
+            _stop_button()
             dpg.add_button(label="Cancel", width=100,
                            callback=lambda: (_learn_stop(), dpg.configure_item(window, show=False)))
 
@@ -862,6 +867,7 @@ def _build_raw_editor() -> None:
         dpg.add_text("", tag="raw_err", color=COL_BAD, wrap=600)
         with dpg.group(horizontal=True):
             dpg.add_button(label="OK", width=100, callback=_raw_ok)
+            _stop_button()
             dpg.add_button(label="Cancel", width=100, callback=lambda: dpg.configure_item("raw_editor", show=False))
 
 
@@ -1283,9 +1289,9 @@ def _build_activity_editor() -> None:
         with dpg.group(horizontal=True):
             dpg.add_button(label="OK", width=100, callback=_activity_ok)
             dpg.add_button(label="Test now", width=100, callback=_activity_test)
-            _stop_button()
             with dpg.tooltip(dpg.last_item()):
                 dpg.add_text("Runs the action (or the first sequence, or the bank's next file) now.")
+            _stop_button()
             dpg.add_button(label="Cancel", width=100, callback=lambda: dpg.configure_item("act_editor", show=False))
 
 

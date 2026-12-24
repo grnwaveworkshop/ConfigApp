@@ -119,8 +119,8 @@ JOINT_HELP = ("Sliders move enabled joints only (the robot clamps to the endpoin
               "are on the Config tab, page 'joint'. Set zero = this angle becomes 0 deg (nothing moves). "
               "Save to SD keeps both. Go to Home / 0 = an enabled joint moves to its home or to 0 deg at its "
               "speed limit. "
-              "Disable lets go softly (park.releaseMs). E-STOP brakes and holds with torque on; pressed again a "
-              "second later it lets go softly; Clear faults lets the joints move again (CanBench 0.9.2+; before "
+              "Disable lets go softly (park.releaseMs). E-STOP brakes and holds with torque on; pressed again "
+              "0.3 s or more later it lets go softly; Clear faults lets the joints move again (CanBench 0.9.2+; before "
               "that it dropped every joint at once). "
               "After a fault that joint's torque is off and the others hold (CanBench 0.7.2+): Clear faults, "
               "then tick its Torque again.")

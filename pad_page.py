@@ -36,6 +36,7 @@ _SEQ_HEAD = re.compile(r"^\s*\[\s*sequence\.([^\]\s]+)\s*\]", re.I | re.M)
 
 class _S:
     do_action: Callable[[str], tuple[bool, str]] = staticmethod(lambda c: (False, "not connected"))
+    stop_robot: Callable[[], tuple[bool, str]] = staticmethod(lambda: (False, "not connected"))
     play_state: Callable[[], int | None] = staticmethod(lambda: None)
     runner: PadRunner | None = None
     folder: Path | None = None
@@ -61,8 +62,12 @@ S = _S()
 
 def init(do_action: Callable[[str], tuple[bool, str]], play_state: Callable[[], int | None],
          get_snapshot: Callable[[], dict] | None = None, write_card: Callable[[str, bytes], None] | None = None,
-         torque_on: Callable[[], bool] | None = None) -> None:
+         torque_on: Callable[[], bool] | None = None,
+         stop_robot: Callable[[], tuple[bool, str]] | None = None) -> None:
+    """do_action(command): one step of a button. stop_robot(): what the page's Stop sends (default:
+    do_action("stop"))."""
     S.do_action = do_action
+    S.stop_robot = stop_robot or (lambda: do_action("stop"))
     S.play_state = play_state
     S.get_snapshot = get_snapshot
     S.write_card = write_card
@@ -123,13 +128,23 @@ def _press(i: int) -> None:
         S.runner.start(S.buttons[i])
 
 
-def _stop() -> None:
+def step_wanted() -> bool:
+    """False once the running button was stopped: its step that still waits for the link isn't sent."""
+    return S.runner is None or S.runner.wanted()
+
+
+def cancel() -> None:
+    """End the button that is running: it sends nothing more. (What the robot is doing goes on.)"""
     if S.runner:
         S.runner.stop(join=False)
 
+
+def _stop() -> None:
+    cancel()
+
     def run() -> None:
         try:
-            ok, msg = S.do_action("stop")
+            ok, msg = S.stop_robot()
             _note(("" if ok else "✗ ") + (msg or "stop"))
         except Exception as e:  # noqa: BLE001
             _note(f"✗ stop: {e}")
