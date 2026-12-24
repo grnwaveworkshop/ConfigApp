@@ -19,9 +19,10 @@ TEXT = "text"
 
 class FrameReader:
     # Cap generously: command replies are short, but a <KT,...> telemetry frame
-    # can be ~300+ bytes. (The firmware's inbound reader is 64 - it only parses
-    # short commands; this reader parses the longer telemetry frames it sends back.)
-    def __init__(self, max_len: int = 512) -> None:
+    # can be ~300+ bytes, and grows as the droids' firmware is merged (a frame over
+    # the cap is dropped: 512 before 0.33). It only bounds a '<' that never closes; a
+    # line break ends that too. (The firmware's own inbound reader is 63 or 127.)
+    def __init__(self, max_len: int = 2048) -> None:
         self._buf = bytearray()
         self._in_frame = False
         self._max = max_len

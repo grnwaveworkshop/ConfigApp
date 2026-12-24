@@ -67,6 +67,10 @@ class Protocol:
         # never answers request(), not even late
         self._apart: dict[str, "queue.Queue[str]"] = {}
         self._apart_tags: set[str] = set()
+        self._tele_box: "queue.Queue[str] | None" = None    # request_telemetry() waiting for a frame
+        # The longest frame the robot reads, None = not known. RobotClient sets it: a longer one is
+        # ignored without a reply, so it isn't sent at all
+        self.frame_max: int | None = None
         self._on_telemetry: Callable[[str], None] | None = None
         self._on_notice: Callable[[str], None] | None = None
         self._on_console: Callable[[str], None] | None = None
@@ -101,7 +105,10 @@ class Protocol:
                 continue
             self._eol_left = _FRAME_EOL
             if frame.startswith(_TELEMETRY_TAG):
-                if self._on_telemetry:
+                box, self._tele_box = self._tele_box, None
+                if box is not None:
+                    box.put(frame)
+                elif self._on_telemetry:
                     self._on_telemetry(frame)
             elif frame.startswith(_NOTICE_TAG):
                 if self._on_notice:
@@ -121,10 +128,32 @@ class Protocol:
 
     def send(self, body: str) -> None:
         """Fire-and-forget a command (e.g. <KR20> stream-rate)."""
+        self._write(body)
+
+    def _write(self, body: str) -> None:
+        if self.frame_max is not None and len(body) > self.frame_max:
+            raise ProtocolError(f"too long for this robot: {len(body)} characters, it reads {self.frame_max}")
         try:
             self.t.write(f"<{body}>".encode("ascii"))
         except TransportError as e:
             raise ProtocolError(str(e)) from e
+
+    def request_telemetry(self, timeout: float = 1.5) -> str:
+        """<KT> and the next telemetry frame, which then doesn't go to the telemetry handler."""
+        timeout = max(timeout, self.t.reply_timeout)
+        if not self.t.is_open:
+            raise ProtocolError("link is down")
+        box: "queue.Queue[str]" = queue.Queue()
+        with self._lock:                 # the write only: other requests go out meanwhile
+            self._tele_box = box
+            self._write(_TELEMETRY_TAG)
+        try:
+            return box.get(timeout=timeout)
+        except queue.Empty as e:
+            raise ProtocolError(f"no reply to <{_TELEMETRY_TAG}>") from e
+        finally:
+            if self._tele_box is box:
+                self._tele_box = None
 
     def request(self, body: str, timeout: float = 1.5) -> str:
         """Send <body> and return its reply: the next non-telemetry frame that isn't about
@@ -143,10 +172,7 @@ class Protocol:
         with self._lock:
             while not self._resp.empty():  # drop stale replies
                 self._resp.get_nowait()
-            try:
-                self.t.write(f"<{body}>".encode("ascii"))
-            except TransportError as e:
-                raise ProtocolError(str(e)) from e
+            self._write(body)
             deadline = time.monotonic() + timeout
             while True:
                 try:
@@ -180,10 +206,10 @@ class Protocol:
             self._apart_tags.add(tag)
             self._apart[tag] = box
             try:
-                self.t.write(f"<{body}>".encode("ascii"))
-            except TransportError as e:
+                self._write(body)
+            except ProtocolError:
                 del self._apart[tag]
-                raise ProtocolError(str(e)) from e
+                raise
         try:
             return box.get(timeout=timeout)
         except queue.Empty as e:

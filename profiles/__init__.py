@@ -26,13 +26,20 @@ that actually differs per robot is:
     user pins/unpins from there; app.py saves that per robot, so this is only the
     starting set. Missing = empty (base.py)
 
-`detect()` picks a profile after a param sweep by matching each profile's
-SIGNATURE_PREFIXES against the key prefixes actually present - no firmware
-change needed to identify which robot is connected.
+`detect()` picks a profile after a param sweep. Firmware of the new kind (Orchestron
+2.47.0+) says in <KP> who it is and what it can do (identity.py), and its settings' names
+are not looked at. Older firmware sends its version only: then each profile's
+SIGNATURE_PREFIXES are matched against the key prefixes actually present.
+
+A profile made from <KP> also has FEATURES (its feature bits; see shows()), and
+SETTINGS_ONLY, a text, when this app can only show its settings pages.
 """
 from __future__ import annotations
 
-from . import base, canbench, orchestron, rx80b, t4imu
+from types import SimpleNamespace
+
+from . import base, canbench, orchestron, orchestron1, rx80b, t4imu
+from .identity import LINK_FORMAT, Identity
 
 # First match wins: CanBench first, its "joint" prefix is unique, and a later robot that also
 # has a ctrl.* page must not be taken for T4-IMU.
@@ -44,11 +51,31 @@ ALL = [canbench, rx80b, orchestron, t4imu]
 active = base
 
 
-def detect(prefixes: set[str]):
-    """Pick the profile whose signature prefixes intersect `prefixes` (the
-    top-level key prefixes seen in a param sweep). Falls back to `base`
-    (config-only, no telemetry decoding) if nothing matches."""
+def detect(prefixes: set[str], who: Identity | None = None):
+    """The robot's profile. `who` is its <KP>: one of the new kind is chosen by its name, format
+    and features. Else (or None) the profile whose signature prefixes intersect `prefixes` (the
+    top-level key prefixes seen in a param sweep), falling back to `base` (config-only, no
+    telemetry decoding) if nothing matches."""
+    if who is not None and who.new_kind:
+        if who.too_new:
+            return _settings_only(who, "Droid Config needs an update for this robot: it speaks link format "
+                                       f"{who.format}, this version knows {LINK_FORMAT}. Settings only.")
+        if who.name == orchestron1.NAME:
+            return orchestron1.build(who.features)
+        return _settings_only(who, f"Droid Config doesn't know the program {who.name or '(no name)'}. Settings only.")
     for prof in ALL:
         if prof.SIGNATURE_PREFIXES & prefixes:
             return prof
     return base
+
+
+def _settings_only(who: Identity, why: str) -> SimpleNamespace:
+    return SimpleNamespace(**{**{k: v for k, v in vars(base).items() if k.isupper()},
+                              "NAME": who.name or base.NAME, "FEATURES": 0, "SETTINGS_ONLY": why})
+
+
+def shows(feature: int) -> bool:
+    """Whether the connected robot has a feature (identity.FEAT_*). True for older firmware, which
+    doesn't say: what it has is found by asking it, as before."""
+    features = getattr(active, "FEATURES", None)
+    return features is None or bool(features & feature)

@@ -1,7 +1,7 @@
 """events.ini as an editable document (Orchestron 2.30+; activities 2.32+; named buttons,
 cycle(), stopA/B, toggleA/B, toggleaudio and rules' when=audio.NAME 2.36+; set:KEY+=N /
 set:KEY-=N and the .repeat gesture 2.37+; random sounds and music independent, audio:norandom /
-nomusic 2.38+), no UI and no I/O.
+nomusic 2.38+; the mode test, and servo settings called joint. 2.47+), no UI and no I/O.
 
 The firmware's events.ini says what every transmitter control does: one rule per line,
 
@@ -24,12 +24,21 @@ by hand can hold anything: a line this module can't read is kept as it is, with
 from __future__ import annotations
 
 import re
+from collections.abc import Container
 from dataclasses import dataclass, field
+
+import compat
 
 # click is the default; release 2.36.0+; repeat 2.37.0+ (a press, then again every
 # button.repeatMs while held, from button.longPressMs after the press)
 GESTURES = ["click", "press", "double", "triple", "long", "release", "repeat"]
-MODES = ["idle", "manual", "control", "auto"]
+# The motion modes' words, by their numbers. 2.47.0 renamed manual to test, still reads manual as it,
+# and added autonomous; 2.46.0 and older refuse a line with test or autonomous. Not to be mixed up
+# with AUDIO_STATES, where manual is the sound mode and stays
+MODES = ["idle", "manual", "control", "auto"]                       # up to 2.46.0
+MODES_TEST = ["idle", "test", "control", "auto", "autonomous"]      # 2.47.0+
+ALL_MODES = ["idle", "test", "manual", "control", "auto", "autonomous"]
+TEST = 1                     # the number of manual / test
 ZONES = ["low", "mid", "high"]
 MAX_CHANNEL = 24
 MAX_BUTTON = 14              # pad buttons; also the most [buttons] on one channel
@@ -117,6 +126,26 @@ US_MIN, US_MAX = 500, 2500       # what the firmware accepts as microseconds
 
 class EventsError(ValueError):
     """A trigger, condition or action this module can't read."""
+
+
+def mode_number(word: str) -> int:
+    """'manual' and 'test' -> 1; -1 for a word that isn't a mode."""
+    w = word.strip().lower()
+    return MODES_TEST.index(w) if w in MODES_TEST else MODES.index(w) if w in MODES else -1
+
+
+def mode_word(word: str, words: list[str] | None) -> str:
+    """A mode's name among `words` ('manual' -> 'test' for 2.47.0+); as it is if they are None or
+    don't have it."""
+    n = mode_number(word)
+    return words[n] if words is not None and 0 <= n < len(words) else word
+
+
+def mode_actions(words: list[str]) -> list[str]:
+    """What mode: offers a rule. Not test: 2.47.0 takes it over the serial link only, or a switch
+    could enter TEST and the radio not get back out. Nor autonomous, which it refuses when the
+    rule fires, until a droid has an outside computer."""
+    return [w for w in words if w not in ("test", "autonomous")]
 
 
 def _int(text: str, lo: int, hi: int, what: str) -> int:
@@ -326,7 +355,8 @@ class Trigger:
             return f"link.{self.link}"
         return f"mode.{self.mode}"
 
-    def describe(self) -> str:
+    def describe(self, words: list[str] | None = None) -> str:
+        """In plain words; words: the robot's names for the modes (default: as written)."""
         if self.source in ("pad", "named"):
             held = "".join(f"{m} + " for m in self.mods)
             button = f"pad button {self.button}" if self.source == "pad" else f"{self.name} button"
@@ -336,7 +366,7 @@ class Trigger:
             return (("leaves " if self.exit else "") + self.cond.describe())
         if self.source == "link":
             return "RC link lost" if self.link == "lost" else "RC link back"
-        return f"mode changes to {self.mode}"
+        return f"mode changes to {mode_word(self.mode, words)}"
 
     @staticmethod
     def parse(key: str) -> "Trigger":
@@ -345,8 +375,8 @@ class Trigger:
         if low in ("link.lost", "link.up"):
             return Trigger("link", link=low[5:])
         if low.startswith("mode."):
-            if low[5:] not in MODES:
-                raise EventsError(f"mode must be one of {', '.join(MODES)}: {k}")
+            if low[5:] not in ALL_MODES:
+                raise EventsError(f"mode must be one of {', '.join(ALL_MODES)}: {k}")
             return Trigger("mode", mode=low[5:])
         if re.match(r"ch\d", low):
             exit_ = low.endswith(".exit")
@@ -421,8 +451,8 @@ def check_set(arg: str, settings: dict[str, tuple[int, int]] | None = None) -> N
     """Raise EventsError for a set: value the firmware refuses: not KEY=VALUE, KEY+=N or KEY-=N;
     a VALUE that isn't a whole number; a step N that isn't a whole number of 1 or more, written
     without a sign (+=-5 is refused). settings ({key: (min, max)}: the robot's table, when it's
-    known) also checks that the setting exists, VALUE is within min..max and N isn't more than
-    max - min, as the firmware does at load."""
+    known) also checks that the setting exists (under this name or, servo. / joint., its other
+    one), VALUE is within min..max and N isn't more than max - min, as the firmware does at load."""
     parts = split_set(arg)
     if not parts or not parts[0]:
         raise EventsError(f"set needs KEY=VALUE, KEY+=N or KEY-=N: {arg.strip()}")
@@ -434,9 +464,10 @@ def check_set(arg: str, settings: dict[str, tuple[int, int]] | None = None) -> N
         raise EventsError(f"set:{key}{op}N steps by a whole number of 1 or more, not '{value}'")
     if settings is None:
         return
-    if key not in settings:
+    name = compat.find_key(key, settings)
+    if name is None:
         raise EventsError(f"no setting called {key}")
-    lo, hi = settings[key]
+    lo, hi = settings[name]
     v = int(value)
     if op == "=" and not lo <= v <= hi:
         raise EventsError(f"{key} must be {lo}-{hi}")
@@ -444,13 +475,26 @@ def check_set(arg: str, settings: dict[str, tuple[int, int]] | None = None) -> N
         raise EventsError(f"set:{key}{op}N steps by 1-{hi - lo} ({key} is {lo}-{hi}), not {v}")
 
 
-def check_action(text: str, settings: dict[str, tuple[int, int]] | None = None) -> None:
+def _check_mode(word: str, words: list[str] | None) -> None:
+    """mode:WORD as an action in the file. words: the connected firmware's (MODES, MODES_TEST); None =
+    not known, then manual passes (up to 2.46.0 takes it)."""
+    number = mode_number(word)
+    if number < 0:
+        raise EventsError(f"mode is {_one_of(mode_actions(words or MODES))}: {word}")
+    if word.lower() == "test" or (number == TEST and words is MODES_TEST):
+        raise EventsError(f"TEST is chosen over the serial link only, not from events.ini: mode:{word}")
+    if number >= len(words or MODES_TEST):
+        raise EventsError(f"{word.upper()} needs Orchestron 2.47.0: mode:{word}")
+
+
+def check_action(text: str, settings: dict[str, tuple[int, int]] | None = None,
+                 words: list[str] | None = None) -> None:
     """Raise EventsError for one action the firmware refuses by its word or a value it can check
     without the SD card: an unknown word, random: / next: (the old forms), a value on a word that
     takes none, no value after ':', a bank outside 0-10, a mode or sound mode it doesn't know,
     toggleaudio:manual, a set: that isn't KEY=VALUE / KEY+=N / KEY-=N (check_set()). Sequence,
     preset and WAV names are the robot's to check; settings (the robot's {key: (min, max)}, when
-    it's known) checks set:'s setting and range too."""
+    it's known) checks set:'s setting and range too, and words (its modes) mode:."""
     t = text.strip()
     if ":" not in t:
         return                      # a word that takes no value, or a bare NAME (seq:NAME)
@@ -467,7 +511,9 @@ def check_action(text: str, settings: dict[str, tuple[int, int]] | None = None) 
         raise EventsError(f"{word} needs a value after ':'")
     if kind == "bank":
         _int(arg, 0, MAX_BANK, f"{word} bank")
-    elif kind in ("mode", "audio", "audio_on") and arg.lower() not in ARG_CHOICES[kind]:
+    elif kind == "mode":
+        _check_mode(arg, words)
+    elif kind in ("audio", "audio_on") and arg.lower() not in ARG_CHOICES[kind]:
         raise EventsError(f"{word} is {_one_of(ARG_CHOICES[kind])}: {arg}")
     elif kind in ARG_WORDS and arg.lower() not in ARG_WORDS[kind]:
         raise EventsError(f"{word} is {_one_of(ARG_WORDS[kind])}: {arg}")
@@ -580,7 +626,7 @@ def parse_when(text: str, strict: bool = True) -> tuple[list[str], list[str], li
     mode or sound mode the firmware doesn't know. Whether the modifiers exist is the document's
     check (EventsDoc.rule_problems())."""
     mods: list[str] = []
-    groups = {"mode.": (MODES, []), "audio.": (AUDIO_STATES, [])}
+    groups = {"mode.": (ALL_MODES, []), "audio.": (AUDIO_STATES, [])}
     for item in (w.strip() for w in text.split("+") if w.strip()):
         prefix = next((p for p in groups if item.lower().startswith(p)), None)
         if prefix is None:
@@ -606,14 +652,21 @@ def format_when(mods: list[str], modes: list[str], audio: list[str]) -> str:
     return "+".join(parts)
 
 
-def when_words(mods: list[str], modes: list[str], audio: list[str]) -> list[str]:
-    """parse_when()'s parts in words: ['shift held', 'in idle / manual', 'when sound mode is music']."""
+def when_words(mods: list[str], modes: list[str], audio: list[str], names: list[str] | None = None) -> list[str]:
+    """parse_when()'s parts in words: ['shift held', 'in idle / manual', 'when sound mode is music'].
+    names: the robot's names for the modes (default: as written)."""
     words = [f"{m} held" for m in mods]
     if modes:
-        words.append("in " + " / ".join(modes))
+        words.append("in " + " / ".join(mode_word(m, names) for m in modes))
     if audio:
         words.append("when sound mode is " + " / ".join(audio))
     return words
+
+
+def _old_when(text: str) -> str:
+    """A when='s mode.test as mode.manual, the rest as written: 'shift+mode.idle|test+audio.music'."""
+    return "+".join(re.sub(r"(?i)\btest\b", "manual", item) if item.strip().lower().startswith("mode.") else item
+                    for item in text.split("+"))
 
 
 @dataclass
@@ -636,8 +689,8 @@ class Rule:
         text = f"{self.trigger.text():<16} = {self.value_text()}"
         return f"{text:<40} {self.comment}" if self.comment else text
 
-    def describe_when(self) -> str:
-        return ", ".join(when_words(self.when_mods, self.when_modes, self.when_audio))
+    def describe_when(self, words: list[str] | None = None) -> str:
+        return ", ".join(when_words(self.when_mods, self.when_modes, self.when_audio, words))
 
     def is_state_rule(self) -> bool:
         """mode:, audio:, preset: and set:KEY=VALUE rules also apply at power-up and link-up
@@ -829,11 +882,14 @@ class EventsDoc:
                 err = f"{l.key} is already a {l.section[:-1]} (line {n})"
         return err
 
-    def rule_problems(self, settings: dict[str, tuple[int, int]] | None = None) -> dict[int, str]:
+    def rule_problems(self, settings: dict[str, tuple[int, int]] | None = None,
+                      words: list[str] | None = None) -> dict[int, str]:
         """{line: problem} for the [events] rules that name a button or modifier the file
         doesn't define (or whose line the firmware refuses), as the firmware reports them.
         settings (the robot's {key: (min, max)}, when it's known): also a set: whose setting,
-        value or step the firmware refuses (check_set())."""
+        value or step the firmware refuses (check_set()). words (the robot's modes, when known):
+        also a mode it doesn't have, or can't be sent to from the file. What fit() can put
+        right when the file is saved to the robot isn't a problem."""
         checked = self._check_named()[0]
         known = {s: {l.key.lower() for n, l in self.entries(s) if not checked[n][1]}
                  for s in ("modifiers", "buttons")}
@@ -847,14 +903,60 @@ class EventsDoc:
                 out[n] = f"no [buttons] line named {t.name}"
             elif missing:
                 out[n] = f"unknown modifier (define it in [modifiers]): {missing[0]}"
-            elif settings is not None:
+            elif words is MODES and "autonomous" in l.rule.when_modes + ([t.mode] if t.source == "mode" else []):
+                out[n] = "AUTONOMOUS needs Orchestron 2.47.0"
+            elif settings is not None or words is not None:
                 for a in flat_actions(l.rule.actions):
                     try:
-                        check_action(a, settings)
+                        check_action(a, settings, words)
                     except EventsError as e:
                         out[n] = str(e)
                         break
         return out
+
+    # -- firmware versions ---------------------------------------------------- #
+    def uses_new_modes(self) -> bool:
+        """A rule or activity names test or autonomous: the file is for 2.47.0 or later."""
+        named: list[str] = []
+        for _n, l in self.rules():
+            if l.rule is not None:
+                t = l.rule.trigger
+                named += l.rule.when_modes + ([t.mode] if t.source == "mode" else [])
+                named += [split_action(a)[1].lower() for a in flat_actions(l.rule.actions)
+                          if split_action(a)[0] == "mode"]
+        for act in self.activities().values():
+            named += act.when_parts()[1]
+        return any(m in ("test", "autonomous") for m in named)
+
+    def fit(self, words: list[str], keys: Container[str]) -> int:
+        """Before the file goes to the robot: write what it doesn't know in its own words. For
+        2.46.0 and older that is mode.test (its mode.manual) and joint.* settings (its servo.*);
+        2.47.0 reads both names of both, so there the file stays as it is. words: the robot's
+        modes; keys: its settings. Returns how many lines changed."""
+        if words is not MODES:
+            return 0
+        changed = 0
+        for i, l in enumerate(self.lines):
+            raw = l.raw
+            if not l.key:
+                continue
+            m = re.search(r"[;#]", raw)
+            body, comment = (raw[:m.start()], raw[m.start():]) if m else (raw, "")
+            key, eq, value = body.partition("=")
+            if l.section == "events":
+                key = re.sub(r"(?i)^(\s*mode\.)test\b", r"\1manual", key)
+                w = re.search(r"(?:^|[\s,])when=", value, re.IGNORECASE)
+                at = w.end() if w else len(value)
+                value = compat.set_keys(value[:at], keys) + _old_when(value[at:])
+            elif l.section.startswith("activity."):
+                value = _old_when(value) if l.key.lower() == "when" else compat.set_keys(value, keys)
+            elif l.section.startswith("preset."):
+                key = key.replace(l.key, compat.find_key(l.key, keys) or l.key)
+            new = key + eq + value + comment
+            if new != raw:
+                self.lines[i] = _parse_line(new, l.section)
+                changed += 1
+        return changed
 
     def presets(self) -> dict[str, list[tuple[str, str]]]:
         """{name: [(setting, value), ...]} from the [preset.NAME] sections, in file order."""
@@ -1084,7 +1186,7 @@ class Activity:
         """(modifiers, modes, audio states) from when=, as written (the robot checks the names)."""
         return parse_when(self.get("when"), strict=False)
 
-    def describe(self) -> str:
+    def describe(self, words: list[str] | None = None) -> str:
         kind = self.kind
         play = self.get("play")
         if kind == "action":
@@ -1109,7 +1211,7 @@ class Activity:
         if cooldown:
             what += f", no repeat within {cooldown}"
         mods, modes, audio = self.when_parts()
-        cond = when_words(mods, modes, audio)
+        cond = when_words(mods, modes, audio, words)
         if kind == "alive" and "auto" not in modes:
             cond.append("in AUTO")
         return what + (" - " + ", ".join(cond) if cond else "")

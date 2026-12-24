@@ -16,7 +16,8 @@ serves its USB serial as raw TCP on port 2323), category letter
 `'K'` ("keys" - config keys), matching each firmware's `CommandProtocol.hpp`:
 
 ```
-<KP>          -> <KP,fwIntVersion>          ping / liveness
+<KP>          -> <KP,fwIntVersion>          ping / liveness; Orchestron 2.47.0+:
+                 <KP,fwIntVersion,format,name,board,features,joints>
 <KC>          -> <KC,count>                 number of config keys
 <KN##>        -> <KN##,min,max,val,key[,scale]>  descriptor of key id ##; scale = display divisor (optional)
 <KD##>        -> <KD##,text>                     one-line description of key id ## (BallBot v0.6.94+;
@@ -74,7 +75,8 @@ Orchestron 2.31.0+ adds, for the Events tab:
 <KFL> / <KFL##>       -> <KFL,count> / <KFL##,name>  WAV files
 <KFR,name,offset>     -> <KFR,offset,total,hex>      read 96 bytes (total -1 = no file)
 <KFO,name,size>       -> <KFO,size>                  start an upload (events.ini, sequences.ini)
-<KFW,hex>             -> <KFW,received>              28 bytes a chunk (inbound frames <= 63 chars)
+<KFW,hex>             -> <KFW,received>              28 bytes a chunk (inbound frames <= 63 chars);
+                                                     61 and 127 from 2.47.0 on
 <KFC,crc32>           -> <KFC,size>                  CRC matches: written, old file kept as .bak
 <KU> / <KUR>          -> <KU,rules,problems>         last load's report (<KUR> reloads first)
 <KU##>                -> <KU##,line,text>            problem ##
@@ -126,6 +128,26 @@ Key ids are positional indices into the firmware's `ConfigParams.def` -
 append-only, never reordered. The app re-learns the full key map every
 connection via `<KC>` + a `<KN##>` sweep; nothing is hardcoded client-side.
 
+### Link format 1 (Orchestron 2.47.0+)
+
+The firmware's `docs/UNIFIED_LINK.md` is the reference. What the app does with it:
+
+- **Who**: six fields or more in `<KP>` (`profiles/identity.py`). Format, name and features choose the
+  profile and the tabs (`profiles.shows(FEAT_...)`, `app.tabs_shown()`). A higher format or an unknown
+  name: settings only, nothing else is asked. One field: older firmware, chosen by its settings as below.
+- **Modes**: 1 is TEST, 4 AUTONOMOUS. A profile's `MODE_WORD` is what `mode:` calls mode 1. `compat.py`
+  makes `mode:manual` / `mode:test` and `servo.*` / `joint.*` the same: `RobotClient.command_for()` puts
+  every action in the robot's words on the way out; pins and files are never rewritten on the PC.
+- **TEST** (`TEST_MODE`): the radio can't stop the droid, and it stays in TEST when the link goes. The
+  banner's Stop and IDLE run on their own thread (`action_now()`), so a job in the queue doesn't hold them
+  up. The mode is read before disconnecting; only a robot that says it left TEST is let go.
+- **Status**: telemetry group `0x40000`, always streamed. Firmware up to 2.46.0 keeps the lowest 8 bits of
+  a mask, so it is never asked for more.
+- **Frame length**: `Protocol.frame_max` (127, or the profile's `FRAME_MAX`, 63 for older Orchestrons; None
+  for the others). A longer frame would get no reply, so it is refused before it is sent.
+- **events.ini**: `eventsini.MODES` / `MODES_TEST` are the two vocabularies, both always read.
+  `EventsDoc.fit()` puts a file in an older robot's words when it is saved to one.
+
 ## Module layout
 
 | File | Responsibility |
@@ -153,9 +175,11 @@ connection via `<KC>` + a `<KN##>` sweep; nothing is hardcoded client-side.
 | `webbridge.py` | `WebBridge`: HTTP on 127.0.0.1 (ThreadingHTTPServer). Serves a page at `/` and `web/bridge.html` at `/test`, and the `/api/*` calls on the shared `JointLink`. Other web origins get 403 unless allowed. `read_only`: only state, disable and e-stop. `/api/state` adds a `bridge` block (version, readOnly, targetHz, targetsSent, keepalivesSent) |
 | `bridge.py` | The web bridge without the GUI: `--port COMx`, `--sim`, `--list`, `--http PORT`, `--page`, `--allow-origin`, `--read-only`, `--save-ini FILE` (the robot's settings + `sim.jN.pos`), `--sim-ini FILE` |
 | `sim_canbench.py` | `SimCanBench`: a `Transport` that answers like CanBench (six simulated joints), keys read from `../CanBench/src/ConfigParams.def`; `load_ini()` takes a config.ini's settings and start angles; a pretend SD card for `<KF…>` and `jointlimits.ini` (0.23.0); the board's recorder, player (follow law as CanBench 0.9.4, lead-in, arrive at the end, `sequences.ini` by the board's rules), logger, `<KJR>`, `<KFL>` and the torque-on refusals (0.24.0) |
+| `sim_orchestron.py` | `SimOrchestron("2.46.0")` / `("2.47.0")`: a `Transport` that answers like that firmware (settings, actions, modes and status, joint names, `events.ini` upload and its check of modes and settings, frame limits); `who=` for another format, name or feature set. Settings from `../Orchestron-unified/src/ConfigParams.def` if it is there |
+| `compat.py` | Words that mean the same on older and newer firmware: `mode:manual` / `mode:test`, `servo.*` / `joint.*` |
 | `envelope.py` | Coupled limits: `jointlimits.ini` parse / format, `learn()` from recorded poses, `apply()` the per-tick rule (the reference for CanBench `src/JointLimits.cpp`) |
 | `limits_page.py` | The Limits tab: record, learn, map, send / read `jointlimits.ini` |
-| `tests/` | `py -m unittest discover tests`: the events.ini model, file commands, text keys and the console text against simulated robots; `test_takeproc` (curves, smoothing, simplify, joining, the ini and JSON round trips), `test_board_takes` (record, play, sequences, the log on the simulated board), `test_board_panel` (the Board rows without a window) |
+| `tests/` | `py -m unittest discover tests`: the events.ini model, file commands, text keys and the console text against simulated robots; `test_takeproc` (curves, smoothing, simplify, joining, the ini and JSON round trips), `test_board_takes` (record, play, sequences, the log on the simulated board), `test_board_panel` (the Board rows without a window), `test_orchestron` and `test_orchestron_app` (2.46.0 and 2.47.0, and that the other robots come up as before) |
 
 ## Config paging is fully generic
 
@@ -188,7 +212,8 @@ layout differs per robot. `profiles/<robot>.py` defines, per robot:
   same `OPMODE_IDLE/MANUAL/CONTROL/AUTO` = 0/1/2/3 convention)
 
 After the `<KC>`/`<KN##>` param sweep, `client.py`'s `refresh_params()` calls
-`profiles.detect()`, which matches the sweep's key prefixes against each
+`profiles.detect()`. Firmware that says who it is in `<KP>` is chosen by that (link format 1 above;
+`profiles/orchestron1.py`). For the rest it matches the sweep's key prefixes against each
 profile's `SIGNATURE_PREFIXES` and sets `profiles.active` accordingly - no
 firmware change needed to identify which robot is connected. Unknown/no match
 falls back to `profiles/base.py` (config editing still works; the Dashboard

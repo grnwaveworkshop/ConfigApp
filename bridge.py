@@ -86,6 +86,13 @@ def main(argv: list[str] | None = None) -> int:
     time.sleep(0.1)
     fw = bot.ping()
     bot.refresh_params()
+    # A robot that says what it is isn't asked for joints it doesn't have, nor driven by a version
+    # of this app that doesn't know its link format
+    why = getattr(profiles.active, "SETTINGS_ONLY", "")
+    if why or (bot.who is not None and bot.who.new_kind and not hasattr(profiles.active, "JOINTS")):
+        print(why or f"{profiles.active.NAME} has no joints for the web bridge")
+        bot.close()
+        return 1
     link = JointLink()
     link.fw_text = f"{fw // 10000}.{(fw // 100) % 100}.{fw % 100}"   # /api/state's "fw"
     bot.set_telemetry_handler(link.on_telemetry)

@@ -22,6 +22,10 @@ Orchestron 2.34+) also gets a "Loop profiler" table, polled while it is open.
 With --terminal, a Terminal tab shows the robot's console output (the text on the USB port
 that isn't a <K...> frame): boot messages after a Reboot, warnings, errors. terminal_page.py.
 
+Firmware that says who it is (Orchestron 2.47.0+) decides which tabs show. It also has the mode
+TEST, where only the serial link controls the droid and its radio can't stop it: then a banner
+with Stop and IDLE stays above every tab, and disconnecting or closing asks to leave TEST first.
+
 A robot with joints (<KJ>: CanBench, RX-80B 2.10.0+) gets a Joints tab: torque on/off, a target
 slider per joint, sweep, e-stop (joints_page.py over joint_link.JointLink). With --bridge, a local web server
 (webbridge.py) lets a browser page - the robot-lamp configurator - drive the same joints:
@@ -52,6 +56,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import dearpygui.dearpygui as dpg                                        # noqa: E402
 
+import compat                                                            # noqa: E402
 import events_page                                                      # noqa: E402
 import joints_page                                                      # noqa: E402
 import limits_page                                                      # noqa: E402
@@ -63,6 +68,7 @@ import drive_page                                                        # noqa:
 from client import RobotClient                                           # noqa: E402
 from joint_link import JointLink                                         # noqa: E402
 from models import TelemetryFrame, TextInfo, scale_for_key               # noqa: E402
+from profiles.identity import FEAT_EVENTS, FEAT_TEXTS                     # noqa: E402
 from protocol import ProtocolError                                       # noqa: E402
 from transport import (HM10_DEFAULT_NAME, TCP_DEFAULT_HOST, BleTransport,  # noqa: E402
                        SerialTransport, TcpTransport, TransportError)
@@ -72,6 +78,8 @@ DEBOUNCE_S = 0.12
 PROF_POLL_S = 1.0        # loop profiler table refresh while open (BLE: PROF_POLL_BLE_S)
 PROF_POLL_BLE_S = 3.0    # 16 replies a sweep: keep a 9600-baud BLE link free for the rest
 PROF_SLOW_US = 1000      # a section whose longest run is this long is shown in amber
+MODE_POLL_S = 1.0        # reading the mode while no telemetry says it (BLE: MODE_POLL_BLE_S)
+MODE_POLL_BLE_S = 3.0
 DEFAULT_STREAM_HZ = 10
 PLOT_POINTS = 400        # rolling history per series (~20 s at 20 Hz)
 REBOOT_WAIT_S = 20.0     # how long a reboot's reconnect keeps trying (USB comes back in ~2-5 s)
@@ -132,6 +140,14 @@ class AppState:
         self.prof_ready = False                # render loop should refresh the panel
         self.prof_poll_due = 0.0
         self.rec_poll_due = 0.0                # next rec:status poll (only while no telemetry)
+        # The motion mode and what the droid is doing, from telemetry or job_mode_poll()
+        self.mode: int | None = None
+        self.droid_status: int | None = None   # None = this robot doesn't say
+        self.mode_t = 0.0                      # time.time() of that
+        self.mode_poll_due = 0.0
+        self.notice = ""                       # why only the settings pages show ("" = they don't)
+        self.leave_ask = ""                    # "disconnect" / "close": ask to leave TEST first
+        self.close_now = False                 # the render loop should end the app
 
 
 state = AppState()
@@ -224,9 +240,40 @@ def implemented_mask() -> int:
     return mask
 
 
+def _note_mode(fr: TelemetryFrame) -> None:
+    """Caller holds state.lock."""
+    if "mode" in fr.raw:
+        state.mode, state.droid_status, state.mode_t = int(fr.raw["mode"]), fr.status, time.time()
+
+
+def in_test() -> bool:
+    """The robot is in a mode where its radio can't stop it (profile TEST_MODE), as last heard."""
+    return state.mode is not None and state.mode == getattr(profiles.active, "TEST_MODE", None)
+
+
+def _read_mode() -> None:
+    """Ask for the mode now (any thread). Only of robots with a TEST mode. ProtocolError if no answer."""
+    b = bot
+    if b is None or getattr(profiles.active, "TEST_MODE", None) is None:
+        return
+    fr = b.snapshot()
+    with state.lock:
+        _note_mode(fr)
+
+
+def joint_names() -> dict[str, str]:
+    """{"s1": "jaw"}: the servos the robot has names for (joint.s1.name, Orchestron 2.47.0+)."""
+    if not getattr(profiles.active, "NAMED_JOINTS", False):
+        return {}
+    with state.lock:
+        return {t.key.split(".")[1]: t.value for t in state.texts
+                if t.group == "joint" and t.key.endswith(".name") and t.value}
+
+
 def on_telemetry(fr: TelemetryFrame) -> None:
     LINK.on_telemetry(fr)
     with state.lock:
+        _note_mode(fr)
         state.telemetry = fr
         state.last_telemetry = time.time()
         _rec_from_telemetry(fr)
@@ -293,6 +340,8 @@ def _force_disconnect(status: str) -> None:
         state.controls_ready = True    # the panel hides while disconnected
         state.rec_state = None
         state.rec_text = ""
+        state.mode = state.droid_status = None
+        state.notice = state.leave_ask = ""
         state.prof = None
         state.prof_rows = []
         state.prof_ready = True        # the profiler panel hides
@@ -335,7 +384,7 @@ def _save_controls() -> None:
 def pin_control(command: str) -> None:
     command = command.strip()
     with state.lock:
-        if not command or command in state.controls:
+        if not command or compat.command_in(command, state.controls):
             return
         state.controls.append(command)
         state.controls_ready = True
@@ -346,9 +395,9 @@ def pin_control(command: str) -> None:
 
 def unpin_control(command: str) -> None:
     with state.lock:
-        if command not in state.controls:
+        if not compat.command_in(command, state.controls):
             return
-        state.controls.remove(command)
+        state.controls = [c for c in state.controls if not compat.same_command(c, command)]
         state.controls_ready = True
         state.actions_ready = True
     _save_controls()
@@ -478,7 +527,7 @@ def _connect(transport) -> None:
     # worker rather than doing it there - closing a transport from inside
     # its own reader thread would try to join itself.
     transport.set_on_lost(
-        lambda reason: io_q.put(lambda: _force_disconnect(f"Connection lost - {reason}")))
+        lambda reason: io_q.put(lambda: _force_disconnect(f"Connection lost - {reason}" + _test_note())))
     if TERMINAL:
         # Before open(): the first bytes can be the boot messages the board kept for us
         b.set_console_handler(terminal_page.LOG.feed)
@@ -493,19 +542,21 @@ def _connect(transport) -> None:
         set_status(f"Loading {b.count()} params ...")
         b.set_telemetry_handler(on_telemetry)
         params = b.refresh_params()  # also auto-detects profiles.active
-        mtp = b.mtp_status()
-        try:
-            acts = b.actions()       # [] on firmware without <KA>
-        except ProtocolError:
-            acts = []
-        try:
-            texts = b.texts()        # [] on firmware without <KX>
-        except ProtocolError:
-            texts = []
-        try:
-            prof = b.profiler()      # None on firmware without <KQ>
-        except ProtocolError:
-            prof = None
+        notice = getattr(profiles.active, "SETTINGS_ONLY", "")
+        mtp, acts, prof = None, [], None
+        texts = _read_texts(b)
+        if notice:
+            b.set_telemetry_handler(None)      # its frames may mean something else
+        else:
+            mtp = b.mtp_status()
+            try:
+                acts = b.actions()   # [] on firmware without <KA>
+            except ProtocolError:
+                pass
+            try:
+                prof = b.profiler()  # None on firmware without <KQ>
+            except ProtocolError:
+                pass
         # Joints (<KJ>): only asked of a profile that has them, so other robots connect as before
         has_joints = hasattr(profiles.active, "JOINTS") and LINK.attach(b)
     except Exception:
@@ -534,6 +585,10 @@ def _connect(transport) -> None:
         state.actions_ready = True
         state.rec_state = None
         state.rec_text = ""
+        state.mode = state.droid_status = None
+        state.mode_t = 0.0
+        state.notice = notice
+        state.leave_ask = ""
         state.prof = prof
         state.prof_rows = []
         state.prof_ready = True
@@ -547,6 +602,10 @@ def _connect(transport) -> None:
         state.desc_fetching = False
         state.desc_new = set()
     events_page.on_connect(b, fw, profiles.active.NAME)
+    try:
+        _read_mode()                   # left in TEST by an earlier session: say so at once
+    except ProtocolError:
+        pass                           # the poll asks again
     # (Hz, mask): the Joints tab needs positions. Only with joints: an RX-80B before 2.10.0 has no
     # joint groups, and its frames would not match the layout
     auto = getattr(profiles.active, "AUTO_STREAM", None) if has_joints else None
@@ -554,13 +613,70 @@ def _connect(transport) -> None:
         b.stream(*auto)
         LINK.note_stream(*auto)        # a take raises the rate and puts this back
     LINK.fw_text = f"{fw // 10000}.{(fw // 100) % 100}.{fw % 100}"
-    set_status(f"Connected - {profiles.active.NAME}, fw {fw // 10000}.{(fw // 100) % 100}.{fw % 100}, "
+    board = f" on {b.who.board}" if b.who is not None and b.who.board else ""
+    set_status(f"Connected - {profiles.active.NAME}{board}, fw {fw // 10000}.{(fw // 100) % 100}.{fw % 100}, "
                f"{len(params)} params" + (f", {LINK.snapshot()['count']} joints" if has_joints else "")
                + (f", telemetry {auto[0]} Hz" if auto else ""))
 
 
+def _read_texts(b: RobotClient) -> list[TextInfo]:
+    if not profiles.shows(FEAT_TEXTS):
+        return []
+    try:
+        return b.texts()             # [] on firmware without <KX>
+    except ProtocolError:
+        return []
+
+
+def _test_note() -> str:
+    """What to add to a "disconnected" status: a droid left in TEST stays there."""
+    return ". The droid was in TEST and stays in it: its radio can't stop it. Reconnect to leave TEST" \
+        if in_test() else ""
+
+
+def _job_leave(what: str) -> None:
+    """Disconnect, or close the app: at once, unless the robot is in TEST, then the render loop asks."""
+    def run() -> None:
+        if link_is_up():
+            try:
+                _read_mode()
+            except ProtocolError:
+                pass                 # no answer: nothing to ask it, so go, and say where it was
+            else:
+                if in_test():
+                    with state.lock:
+                        state.leave_ask = what
+                    return
+        _leave(what)
+    io_q.put(run)
+
+
+def _leave(what: str) -> None:
+    _force_disconnect("Disconnected" + _test_note())
+    if what == "close":
+        state.close_now = True
+
+
 def job_disconnect() -> None:
-    io_q.put(lambda: _force_disconnect("Disconnected"))
+    _job_leave("disconnect")
+
+
+def job_leave_test(what: str) -> None:
+    """The dialog's "Go to IDLE": only a robot that says it left TEST is let go."""
+    def run() -> None:
+        why = ""
+        if link_is_up():
+            try:
+                ok, msg = bot.run_action("mode:idle")
+                _read_mode()
+                why = "" if not in_test() else msg if not ok else "the droid is still in TEST"
+            except ProtocolError as e:
+                why = str(e)
+        if why:
+            set_status(f"Still connected: couldn't leave TEST - {why}")
+            return
+        _leave(what)
+    io_q.put(run)
 
 
 def job_set(key: str, val: int) -> None:
@@ -672,10 +788,7 @@ def job_reload() -> None:
         if not link_is_up():
             return
         params = bot.reload()
-        try:
-            texts = bot.texts()
-        except ProtocolError:
-            texts = []
+        texts = _read_texts(bot)
         with state.lock:
             state.params = sorted(params.values(), key=lambda p: p.id)
             state.texts = texts
@@ -713,17 +826,44 @@ def job_mtp_toggle() -> None:
 
 def job_action(command: str) -> None:
     """Run one action on the robot (<KA,command>) - same vocabulary as its events.ini."""
-    def run() -> None:
-        if not link_is_up():
-            return
+    io_q.put(lambda: _action(command))
+
+
+def action_now(command: str) -> None:
+    """The same at once, past whatever is queued (an events.ini upload takes seconds): Stop and
+    IDLE while the droid is in TEST."""
+    threading.Thread(target=_action, args=(command,), daemon=True).start()
+
+
+def _action(command: str) -> None:
+    b = bot
+    if b is None or not b.is_open:
+        return
+    command = b.command_for(command)           # as sent: a pinned mode:manual may be mode:test
+    try:
+        ok, msg = b.run_action(command)
+    except ProtocolError as e:
+        set_confirm(f"✗ {command}: {e}")
+        return
+    set_confirm(("✓ " if ok else "✗ ") + f"{command}: {msg}")
+    word = command.lower()
+    if word.startswith("rec:"):
+        _rec_from_reply(msg)
+    if word == "stop" or word.startswith("mode:"):
         try:
-            ok, msg = bot.run_action(command)
-        except ProtocolError as e:
-            set_confirm(f"✗ {command}: {e}")
-            return
-        set_confirm(("✓ " if ok else "✗ ") + f"{command}: {msg}")
-        if command.strip().lower().startswith("rec:"):
-            _rec_from_reply(msg)
+            _read_mode()
+        except ProtocolError:
+            pass                               # the poll asks again
+
+
+def job_mode_poll() -> None:
+    """The mode while no telemetry says it: a droid in TEST must not go unnoticed."""
+    def run() -> None:
+        if link_is_up():
+            try:
+                _read_mode()
+            except ProtocolError:
+                pass
     io_q.put(run)
 
 
@@ -859,9 +999,10 @@ def on_apply_hz() -> None:
     for name, bit, fields in profiles.active.TELEMETRY_GROUPS:
         if fields and dpg.does_item_exist(f"grp_{name}") and dpg.get_value(f"grp_{name}"):
             mask |= bit
-    mask &= implemented_mask()
-    job_stream(int(dpg.get_value("stream_hz")), mask or implemented_mask())
-    build_dashboard_fields(mask or implemented_mask())
+    mask = mask & implemented_mask() or implemented_mask()
+    mask |= implemented_mask() & getattr(profiles.active, "TELE_STATE", 0)   # shown beside the mode
+    job_stream(int(dpg.get_value("stream_hz")), mask)
+    build_dashboard_fields(mask)
 
 
 def on_run_action(sender=None, app_data=None) -> None:
@@ -986,9 +1127,11 @@ def _build_subgrouped_page(params: list, parent: str) -> None:
         dpg.add_text("General", parent=parent, color=(150, 200, 255))
         _param_rows(glob, parent)
         dpg.add_separator(parent=parent)
-    with dpg.tab_bar(parent=parent):
+    page = params[0].group
+    names = joint_names() if page == "joint" else {}
+    with dpg.tab_bar(parent=parent, tag="sub_tabs", user_data=page):
         for sub in per:            # firmware order (0.5.0; was alphabetical)
-            with dpg.tab(label=sub):
+            with dpg.tab(label=f"{sub} {names.get(sub, '')}".strip(), tag=f"sub_{sub}"):
                 # Strip the "page.sub." prefix - the tab already says which one.
                 _param_rows(per[sub], dpg.last_item(),
                             label_of=lambda i: i.key.split(".", 2)[2])
@@ -1013,6 +1156,9 @@ def build_nav() -> None:
 
 def build_page() -> None:
     """Rebuild the right-hand pane for the selected page (or the search results)."""
+    # A rebuild of the same page (a text was set) stays on its sub-tab
+    was = (dpg.get_item_user_data("sub_tabs"), dpg.get_value("sub_tabs")) if dpg.does_item_exist("sub_tabs") else None
+    was = was and (was[0], dpg.get_item_alias(was[1]) if isinstance(was[1], int) and was[1] else was[1])
     dpg.delete_item("page_group", children_only=True)
     if not state.params:
         dpg.add_text("Not connected.", parent="page_group")
@@ -1042,6 +1188,8 @@ def build_page() -> None:
 
     if pages_mod.has_subgroups(params):
         _build_subgrouped_page(params, "page_group")
+        if was and was[0] == state.current_page and was[1] and dpg.does_item_exist(was[1]):
+            dpg.set_value("sub_tabs", was[1])
     else:
         _param_rows(params, "page_group")
     job_fetch_descriptions([p.key for p in params if not isinstance(p, TextInfo)])
@@ -1052,6 +1200,8 @@ def build_telemetry_groups() -> None:
     dpg.delete_item("telemetry_groups", children_only=True)
     avail = implemented_mask()
     for name, bit, fields in profiles.active.TELEMETRY_GROUPS:
+        if getattr(profiles.active, "STATUS_FIELD", None) in fields:
+            continue                           # always streamed: it is beside the mode
         on = bool(fields) and bool(avail & bit)
         dpg.add_checkbox(label=name, tag=f"grp_{name}", parent="telemetry_groups",
                          default_value=on, enabled=on)
@@ -1069,18 +1219,18 @@ def build_actions() -> None:
     for group, label, command in state.actions:     # firmware order
         groups.setdefault(group, []).append((label, command))
     per_row = 4
-    pinned = set(state.controls)
     for group, items in groups.items():
         dpg.add_text(group, parent="actions_group", color=(150, 200, 255))
         for i in range(0, len(items), per_row):
             row = dpg.add_group(horizontal=True, parent="actions_group")
             for label, command in items[i:i + per_row]:
+                pinned = compat.command_in(command, state.controls)
                 btn = dpg.add_button(label=label, parent=row, width=190, user_data=command,
                                      callback=lambda s, a, u: job_action(u))
                 with dpg.tooltip(btn):
                     dpg.add_text(f"{command}\n\nRight-click to pin it to the Dashboard"
-                                 + (" (pinned)" if command in pinned else ""))
-                _pin_menu(btn, command, command in pinned)
+                                 + (" (pinned)" if pinned else ""))
+                _pin_menu(btn, command, pinned)
         dpg.add_spacer(height=6, parent="actions_group")
 
 
@@ -1098,7 +1248,7 @@ def _pin_menu(item: int, command: str, pinned: bool) -> None:
 def _control_label(command: str) -> str:
     """A pinned command's button label: the firmware's label for it, else the command."""
     for _group, label, cmd in state.actions:
-        if cmd == command:
+        if compat.same_command(cmd, command):
             return label
     return command
 
@@ -1125,7 +1275,7 @@ def build_controls() -> None:
             btn = dpg.add_button(label=_control_label(command), parent=row, width=150, tag=tag,
                                  user_data=command, callback=lambda s, a, u: job_action(u))
             with dpg.tooltip(btn):
-                dpg.add_text(command)
+                dpg.add_text(bot.command_for(command) if bot is not None else command)
             _pin_menu(btn, command, True)
     dpg.add_separator(parent="controls_group")
 
@@ -1190,7 +1340,7 @@ def build_dashboard_fields(mask: int) -> None:
     enabled: list[str] = []
     for _name, bit, group_fields in profiles.active.TELEMETRY_GROUPS:
         if mask & bit:
-            enabled.extend(group_fields)
+            enabled.extend(f for f in group_fields if f != getattr(profiles.active, "STATUS_FIELD", None))
     enabled_set = set(enabled)
     _dash_fields = enabled
     _dash_items = []
@@ -1205,15 +1355,16 @@ def build_dashboard_fields(mask: int) -> None:
     if not panels:
         # Generic fallback: flat grid of every streamed field.
         cols = 4
+        width = 190 if getattr(profiles.active, "NAMED_JOINTS", False) else 130    # "s1 jaw: 90"
         with dpg.table(parent="dash_fields", header_row=False,
                        policy=dpg.mvTable_SizingFixedFit, row_background=True):
             for _ in range(cols):
-                dpg.add_table_column(init_width_or_weight=130, width_fixed=True)
+                dpg.add_table_column(init_width_or_weight=width, width_fixed=True)
             for row_start in range(0, len(enabled), cols):
                 with dpg.table_row():
                     for f in enabled[row_start:row_start + cols]:
                         dpg.add_text(f"{f}: -", tag=f"d_{f}")
-                        _dash_items.append((f"d_{f}", f, f + ": {:g}"))
+                        _dash_items.append((f"d_{f}", f, "{name}: {:g}"))
         return
 
     # Two panels per row keeps it readable without a very tall window.
@@ -1253,6 +1404,15 @@ def build_dashboard_fields(mask: int) -> None:
     _reset_plot_buffers()
 
 
+def mode_text(mode: int, status: int | None) -> str:
+    """The Dashboard's line: "Mode: TEST   Status: ON"."""
+    text = f"Mode: {profiles.active.MODE_NAMES.get(mode, '?')}"
+    if status is not None:
+        # a number this version doesn't know is shown as it is
+        text += f"   Status: {getattr(profiles.active, 'STATUS_NAMES', {}).get(status, status)}"
+    return text
+
+
 def update_dashboard(fr: TelemetryFrame) -> None:
     spec = getattr(profiles.active, "DASHBOARD", None)
     labels = (spec or {}).get("state_labels") if spec else None
@@ -1261,11 +1421,12 @@ def update_dashboard(fr: TelemetryFrame) -> None:
         dpg.set_value("d_mode", f"State: {label}")
         dpg.configure_item("d_mode", color=color)
     else:
-        dpg.set_value("d_mode", f"Mode: {fr.mode_name}")
+        dpg.set_value("d_mode", mode_text(int(fr.raw.get("mode", -1)), fr.status))
+    names = joint_names()
     for tag, key, fmt in _dash_items:
         if dpg.does_item_exist(tag):
             try:
-                dpg.set_value(tag, fmt.format(fr.get(key)))
+                dpg.set_value(tag, fmt.format(fr.get(key), name=f"{key} {names.get(key, '')}".strip()))
             except (ValueError, TypeError):
                 dpg.set_value(tag, f"{fr.get(key):g}")
 
@@ -1332,7 +1493,15 @@ def build_layout() -> None:
             dpg.add_text("", tag="rec_text", color=(235, 90, 90))
             dpg.add_spacer(width=40)
             dpg.add_text("", tag="confirm_text", color=(150, 220, 150))
-        dpg.add_text("Disconnected", tag="status_text", color=(200, 200, 120))
+        dpg.add_text("Disconnected", tag="status_text", color=(200, 200, 120), wrap=0)
+        dpg.add_text("", tag="notice_text", color=(255, 170, 60), show=False, wrap=0)
+        # While the droid is in TEST, above every tab
+        with dpg.group(horizontal=True, tag="test_banner", show=False):
+            dpg.add_text("TEST: only this link controls the droid. Its radio is off and can't stop it.",
+                         color=(255, 170, 60))
+            dpg.add_button(label="Stop", tag="test_stop", width=80, callback=lambda: action_now("stop"))
+            dpg.add_button(label="IDLE", tag="test_idle", width=80, callback=lambda: action_now("mode:idle"))
+            dpg.bind_item_theme("test_stop", "theme_recording")
         dpg.add_separator()
 
         with dpg.tab_bar(tag="main_tabs"):
@@ -1354,7 +1523,7 @@ def build_layout() -> None:
                     with dpg.child_window(tag="page_panel"):
                         dpg.add_group(tag="page_group")
 
-            with dpg.tab(label="Dashboard"):
+            with dpg.tab(label="Dashboard", tag="tab_dash"):
                 dpg.add_group(tag="controls_group")    # pinned action buttons (build_controls)
                 with dpg.group(horizontal=True):
                     dpg.add_text("Rate Hz:")
@@ -1384,7 +1553,7 @@ def build_layout() -> None:
                     dpg.add_spacer(height=6)
                     dpg.add_group(tag="dash_plots")
 
-            with dpg.tab(label="Actions"):
+            with dpg.tab(label="Actions", tag="tab_actions"):
                 dpg.add_text("Run things on the robot. Any action its events.ini understands works "
                              "here too, e.g. seq:wave, wavA:2001, randomA:2, mode:control, rec:toggle.",
                              wrap=900, color=(160, 160, 160))
@@ -1405,7 +1574,7 @@ def build_layout() -> None:
             with dpg.tab(label="Pad", tag="tab_pad"):
                 pad_page.build()
 
-            with dpg.tab(label="Events"):
+            with dpg.tab(label="Events", tag="tab_events"):
                 events_page.build()
 
             # Robots with joints (CanBench, RX-80B): shown while one is connected (main loop)
@@ -1433,6 +1602,72 @@ def build_layout() -> None:
                 dpg.configure_item("reboot_modal", show=False), job_reboot()))
             dpg.add_button(label="Cancel", width=100,
                            callback=lambda: dpg.configure_item("reboot_modal", show=False))
+
+
+    # Disconnecting or closing while the droid is in TEST
+    with dpg.window(label="The droid is in TEST", tag="leave_modal", modal=True, show=False,
+                    no_resize=True, no_close=True, width=440):
+        dpg.add_text("In TEST the radio is off and can't stop the droid, and without this link nothing can. "
+                     "It stays in TEST until it is told otherwise.", wrap=410)
+        dpg.add_button(label="Go to IDLE", tag="leave_idle", width=410,
+                       callback=lambda: _leave_answer(job_leave_test))
+        dpg.add_button(label="Stay in TEST", tag="leave_stay", width=410,
+                       callback=lambda: _leave_answer(lambda what: io_q.put(lambda: _leave(what))))
+        dpg.add_button(label="Cancel", tag="leave_cancel", width=410, callback=lambda: _leave_answer(_leave_cancel))
+        dpg.add_button(label="Stop the droid now", tag="leave_stop", width=410, callback=lambda: action_now("stop"))
+        dpg.bind_item_theme("leave_stop", "theme_recording")
+
+
+_leave_what = ""             # what the open leave_modal is about
+_opening: list[tuple[int, int | str]] = []     # (at this frame, the dialog to open)
+_covered: list[int] = []     # the dialog that was open (a rule being edited): back on Cancel
+
+
+def _open_soon(dialogs) -> None:
+    """Open them once the dialog just hidden is gone: in the same frame the new one would close."""
+    _opening.extend((dpg.get_frame_count() + 3, w) for w in dialogs)
+
+
+def _open_due() -> None:
+    while _opening and dpg.get_frame_count() >= _opening[0][0]:
+        dpg.configure_item(_opening.pop(0)[1], show=True)
+
+
+def _ask_leave(what: str) -> None:
+    global _leave_what
+    _leave_what = what
+    verb = "close" if what == "close" else "disconnect"
+    dpg.configure_item("leave_idle", label=f"Go to IDLE and {verb}")
+    dpg.configure_item("leave_stay", label=f"Stay in TEST and {verb}")
+    # Only one dialog can be open at a time: a second one wouldn't show at all
+    _covered[:] = [w for w in dpg.get_windows() if dpg.get_item_alias(w) != "leave_modal"
+                   and dpg.get_item_configuration(w).get("modal") and dpg.is_item_shown(w)]
+    for w in _covered:
+        dpg.configure_item(w, show=False)
+    _open_soon(["leave_modal"])
+
+
+def _leave_answer(do) -> None:
+    dpg.configure_item("leave_modal", show=False)
+    do(_leave_what)
+
+
+def _leave_cancel(_what: str) -> None:
+    _open_soon(_covered)
+
+
+def _on_close() -> None:
+    """The window's X. While the droid is in TEST the window stays open (main loop) and asks."""
+    if in_test():
+        _job_leave("close")
+
+
+def tabs_shown(connected: bool, notice: str) -> dict[str, bool]:
+    """The tabs that depend on what the robot says it has (the joint tabs: see main()). With none
+    connected all show; with a robot this version doesn't know, none, so only Config is left."""
+    full = not notice
+    events = not connected or (full and profiles.shows(FEAT_EVENTS))
+    return {"tab_dash": full, "tab_actions": full, "tab_pad": events, "tab_events": events}
 
 
 def _pad_action(command: str) -> tuple[bool, str]:
@@ -1495,7 +1730,8 @@ def main(argv: list[str] | None = None) -> int:
     TERMINAL = args.terminal
     events_page.init(io_put=io_q.put, get_bot=lambda: bot if link_is_up() else None,
                      set_status=set_status, param_keys=lambda: [p.key for p in state.params],
-                     on_saved=job_refresh_actions)   # rules name the sequences the Actions tab lists
+                     on_saved=job_refresh_actions,   # rules name the sequences the Actions tab lists
+                     joint_names=joint_names, stop_now=lambda: action_now("stop"))
     joints_page.init(LINK, bridge_text=_bridge_text)
     limits_page.init(LINK, recorder=lambda: joints_page.S.recorder)   # one take recorder for both tabs
     drive_page.init(LINK)
@@ -1509,7 +1745,10 @@ def main(argv: list[str] | None = None) -> int:
         BRIDGE.start()
     dpg.create_context()
     build_layout()
-    dpg.create_viewport(title=f"Droid Config v{__version__}", width=1100, height=760)
+    title = f"Droid Config v{__version__}"
+    dpg.create_viewport(title=title, width=1100, height=760)
+    dpg.set_exit_callback(_on_close)
+    held_open = False        # the window's X asks first
     dpg.setup_dearpygui()
     dpg.show_viewport()
     dpg.set_primary_window("root", True)
@@ -1542,6 +1781,24 @@ def main(argv: list[str] | None = None) -> int:
             rec_text = state.rec_text
             ble_devs = state.ble_devices if state.ble_ready else None
             state.ble_ready = False
+            notice = state.notice
+            test = connected and in_test()
+            mode, droid_status = state.mode, state.droid_status
+            ask, state.leave_ask = state.leave_ask, ""
+            close_now = state.close_now
+        if close_now:
+            dpg.stop_dearpygui()
+        if test != held_open:
+            held_open = test
+            dpg.configure_viewport(title, disable_close=test)
+        if ask:
+            _ask_leave(ask)
+        _open_due()
+        dpg.configure_item("test_banner", show=test)
+        dpg.set_value("notice_text", notice)
+        dpg.configure_item("notice_text", show=bool(notice))
+        for tag, show in tabs_shown(connected, notice).items():
+            dpg.configure_item(tag, show=show)
         if ble_devs is not None:
             items = [f"{a}  {n}" for a, n in ble_devs]
             dpg.configure_item("ble_combo", items=items)
@@ -1553,7 +1810,7 @@ def main(argv: list[str] | None = None) -> int:
         # Over Wi-Fi the module holds the robot's USB port, so no PC would see the card. Exit stays,
         # for a robot found in MTP mode
         on_wifi = isinstance(getattr(bot, "t", None), TcpTransport)
-        dpg.configure_item("btn_mtp", show=connected and (bool(mtp_active) or not on_wifi),
+        dpg.configure_item("btn_mtp", show=connected and not notice and (bool(mtp_active) or not on_wifi),
                            label="Exit MTP Mode" if mtp_active else "Enter MTP Mode")
         dpg.configure_item("btn_reboot", show=connected and can_reboot)
         dpg.configure_item("tip_reboot", show=connected and can_reboot)
@@ -1578,6 +1835,11 @@ def main(argv: list[str] | None = None) -> int:
                 and now >= state.rec_poll_due and io_q.empty():
             state.rec_poll_due = now + 1.0
             job_rec_poll()
+        if connected and getattr(profiles.active, "TEST_MODE", None) is not None:
+            every = MODE_POLL_BLE_S if isinstance(getattr(bot, "t", None), BleTransport) else MODE_POLL_S
+            if now - state.mode_t > every and now >= state.mode_poll_due and io_q.empty():
+                state.mode_poll_due = now + every
+                job_mode_poll()
         if connected and has_prof and dpg.get_value("prof_header") \
                 and now >= state.prof_poll_due and io_q.empty():
             ble = isinstance(getattr(bot, "t", None), BleTransport)
@@ -1613,6 +1875,10 @@ def main(argv: list[str] | None = None) -> int:
             update_dashboard(fr)
             with state.lock:
                 state.telemetry = None
+        elif connected and mode is not None and getattr(profiles.active, "TEST_MODE", None) is not None:
+            dpg.set_value("d_mode", mode_text(mode, droid_status))      # read without telemetry
+        elif not connected:
+            dpg.set_value("d_mode", "State: -")
         update_plots()
 
         events_page.update()

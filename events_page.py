@@ -1,6 +1,6 @@
 """Events tab: edit the robot's events.ini without touching the text (Orchestron 2.31.0+;
 activities and the 2.32 actions with firmware 2.32.0+; named buttons and cycle() 2.36.0+;
-set: raise by / lower by and the repeat gesture 2.37.0+).
+set: raise by / lower by and the repeat gesture 2.37.0+; the mode TEST 2.47.0+).
 
 What every transmitter control does is a rule in events.ini (see eventsini.py). This tab
 reads the file from the robot's SD card, shows each rule in plain words, edits them with
@@ -10,7 +10,10 @@ which shows on that row. While connected, a row lights up when its rule fires. T
 tab lists the [buttons] with a live "down" light; its editor's Capture takes a transmitter
 button's channel and value.
 
-Files can also be opened and saved on the PC, with or without a robot.
+Files can also be opened and saved on the PC, with or without a robot. A file may say mode.manual
+or mode.test (its name from 2.47.0 on), servo. or joint. settings: both are read. The editors write
+the connected robot's words (S.words), and saving to an older robot puts the whole file in its words
+(EventsDoc.fit()).
 
 Threading as app.py: robot I/O runs as jobs on app.py's io worker; callbacks only change
 the document and set flags; widgets are created and rebuilt on the render loop (update()).
@@ -27,6 +30,8 @@ from pathlib import Path
 import dearpygui.dearpygui as dpg
 
 import eventsini as ev
+import profiles
+from profiles.identity import FEAT_EVENTS
 from protocol import ProtocolError
 
 MIN_FW = 23100                  # first Orchestron with <KF> <KU> <KV> <KI>
@@ -80,6 +85,9 @@ class _State:
         # Connection
         self.fw = 0
         self.supported = False
+        # The motion modes' words to offer and write: ev.MODES or ev.MODES_TEST, never a copy
+        self.words = ev.MODES           # the connected robot's; without one, what the file needs
+        self.last_words = ev.MODES      # the last robot's
 
 
 S = _State()
@@ -90,6 +98,8 @@ _get_bot: Callable[[], object] = lambda: None
 _set_status: Callable[[str], None] = lambda msg: None
 _param_keys: Callable[[], list[str]] = lambda: []
 _on_saved: Callable[[], None] = lambda: None
+_joint_names: Callable[[], dict[str, str]] = lambda: {}
+_stop_now: Callable[[], None] = lambda: None
 
 # Editor state (main thread only)
 _edit_line: int | None = None       # line being edited, None = a new rule
@@ -99,9 +109,12 @@ _cycle_next: dict[str, int] = {}    # Test on a cycle(...): the item it runs nex
 _btn_rows: list[tuple[int, str, ev.Condition | None]] = []
 
 
-def init(io_put, get_bot, set_status, param_keys, on_saved) -> None:
-    global _io_put, _get_bot, _set_status, _param_keys, _on_saved
+def init(io_put, get_bot, set_status, param_keys, on_saved, joint_names=dict, stop_now=lambda: None) -> None:
+    """joint_names() -> {"s1": "jaw"}: shown beside the servos to tick (2.47.0+). stop_now(): the
+    robot's stop action at once, not behind the jobs in the queue."""
+    global _io_put, _get_bot, _set_status, _param_keys, _on_saved, _joint_names, _stop_now
     _io_put, _get_bot, _set_status, _param_keys, _on_saved = io_put, get_bot, set_status, param_keys, on_saved
+    _joint_names, _stop_now = joint_names, stop_now
 
 
 # --------------------------------------------------------------------------- #
@@ -111,7 +124,10 @@ def on_connect(bot, fw: int, profile: str) -> None:
     """io worker, right after connecting."""
     with S.lock:
         S.fw = fw
-        S.supported = profile == "Orchestron" and fw >= MIN_FW
+        S.supported = profile == "Orchestron" and fw >= MIN_FW and profiles.shows(FEAT_EVENTS)
+        if S.supported:
+            new = getattr(profiles.active, "MODE_WORD", "manual") == "test"
+            S.words = S.last_words = ev.MODES_TEST if new else ev.MODES
         S.need_rebuild = True
     if not S.supported:
         return
@@ -134,6 +150,13 @@ def on_disconnect() -> None:
 
 def _bot():
     return _get_bot() if S.supported else None
+
+
+def _words_for_file() -> None:
+    """A document came from the PC. With no robot connected: the new words if it uses them, else the
+    last robot's (mode.manual is read by every firmware). Caller holds S.lock."""
+    if not S.supported:
+        S.words = ev.MODES_TEST if S.doc.uses_new_modes() else S.last_words
 
 
 # --------------------------------------------------------------------------- #
@@ -185,8 +208,11 @@ def job_load() -> None:
 
 
 def job_save() -> None:
+    keys = _setting_ranges() or {}
     with S.lock:
         doc = S.doc
+        if S.supported and doc.fit(S.words, keys):      # an older robot: mode.manual, servo.*
+            S.dirty = S.need_rebuild = True
         text = doc.text()
         lines = list(doc.lines)          # what is uploaded, whatever is edited meanwhile
     data = text.encode("utf-8")
@@ -283,6 +309,7 @@ def _changed() -> None:
 def _new_doc() -> None:
     with S.lock:
         S.doc, S.loaded, S.source, S.dirty = ev.EventsDoc(ev.NEW_FILE), True, "new", True
+        _words_for_file()
         S.synced, S.problems, S.loose_problems = {}, {}, []
         S.need_rebuild = True
         S.note = "New events.ini - Save to robot or Save file when it's ready"
@@ -296,6 +323,7 @@ def _open_file(path: str) -> None:
         return
     with S.lock:
         S.doc, S.loaded, S.source, S.dirty = ev.EventsDoc(text), True, path, False
+        _words_for_file()
         S.synced, S.problems, S.loose_problems = {}, {}, []
         S.need_rebuild = True
         S.note = f"Opened {path} - Save to robot to use it"
@@ -384,11 +412,22 @@ def _action_get(tag: Callable[[str], str]) -> str | None:
     return ev.join_action(word, arg)
 
 
+# A row's mode that isn't offered (mode:manual in a file for 2.47.0+): kept as it is, not turned
+# into the first of the list when the rule is opened. argc tag -> the mode
+_kept_mode: dict[str, str] = {}
+
+
+def _row_choices(tag: Callable[[str], str], kind: str | None) -> list[str]:
+    choices = _arg_choices(kind)
+    kept = _kept_mode.get(tag("argc"), "") if kind == "mode" else ""
+    return choices + [kept] if kept else choices
+
+
 def _action_show(tag: Callable[[str], str]) -> None:
     """Show the row's value widgets for its action."""
     word = _row_word(tag)
     kind = ev.ACTION_ARG.get(word) if word else None
-    choices = _arg_choices(kind)
+    choices = _row_choices(tag, kind)
     setting = kind == "set"
     dpg.configure_item(tag("argc"), show=bool(kind) and bool(choices), items=choices)
     dpg.configure_item(tag("argt"), show=bool(kind) and not choices, hint=ev.ARG_HINTS.get(kind or "", ""),
@@ -405,7 +444,10 @@ def _action_put(tag: Callable[[str], str], action: str | None, unknown: str) -> 
     word, arg = ev.split_action(action) if action else ("", "")
     kind = ev.ACTION_ARG.get(word)
     dpg.set_value(tag("act"), ev.ACTION_LABEL.get(word, unknown))
-    choices = _arg_choices(kind)
+    known = kind != "mode" or arg.lower() in _arg_choices(kind)
+    arg = arg.lower() if kind == "mode" else arg
+    _kept_mode[tag("argc")] = "" if known else arg
+    choices = _row_choices(tag, kind)
     match = next((c for c in choices if c == arg or c.split()[0] == arg), None) if arg else None
     dpg.set_value(tag("argc"), match or (choices[0] if choices else ""))
     key, op, value = (ev.split_set(arg) or (arg, "=", "")) if kind == "set" else (arg, "=", "")
@@ -473,6 +515,32 @@ def _cond_widgets(prefix: str) -> None:
         dpg.add_text("", tag=f"{prefix}_met")
 
 
+# --------------------------------------------------------------------------- #
+# Motion modes: one tick box per mode number, labelled in the robot's words
+# --------------------------------------------------------------------------- #
+def _modes_build(prefix: str, callback) -> None:
+    dpg.add_text("mode:")
+    for i, word in enumerate(ev.MODES_TEST):
+        dpg.add_checkbox(label=word, tag=f"{prefix}_{i}", callback=callback)
+
+
+def _modes_put(prefix: str, modes: list[str]) -> None:
+    """Tick these modes, whichever words they are in. A mode the robot doesn't have shows only
+    when it is ticked already, so editing a rule never drops it."""
+    ticked = {ev.mode_number(m) for m in modes}
+    for i, word in enumerate(ev.MODES_TEST):
+        has = i < len(S.words)
+        dpg.configure_item(f"{prefix}_{i}", label=S.words[i] if has else word, show=has or i in ticked)
+        dpg.set_value(f"{prefix}_{i}", i in ticked)
+
+
+def _modes_get(prefix: str) -> tuple[list[str], bool]:
+    """(the ticked modes in the robot's words, all of them are)."""
+    shown = [i for i in range(len(ev.MODES_TEST)) if dpg.is_item_shown(f"{prefix}_{i}")]
+    got = [dpg.get_item_label(f"{prefix}_{i}") for i in shown if dpg.get_value(f"{prefix}_{i}")]
+    return got, len(got) == len(shown)
+
+
 def _rule_from_editor() -> ev.Rule:
     src = _SOURCE_KEYS[_SOURCES.index(dpg.get_value("re_source"))]
     t = ev.Trigger(src)
@@ -496,8 +564,8 @@ def _rule_from_editor() -> ev.Rule:
     if dpg.get_value("re_cycle") and actions:
         actions = [ev.format_cycle(actions)]
     when_mods = [] if src in _BUTTONS else mods
-    when_modes = [m for m in ev.MODES if dpg.get_value(f"re_when_{m}")]
-    if len(when_modes) == len(ev.MODES):
+    when_modes, every_mode = _modes_get("re_when")
+    if every_mode:
         when_modes = []
     when_audio = [a for a in ev.AUDIO_STATES if dpg.get_value(f"re_audio_{a}")]
     if len(when_audio) == len(ev.AUDIO_STATES):
@@ -549,6 +617,8 @@ def _arg_choices(kind: str | None) -> list[str]:
             return [f"{m.group(1)}  {w}" for w in S.wavs if (m := re.match(r"(\d+)", w))]
         if kind == "preset":
             return list(S.doc.presets())
+        if kind == "mode":
+            return ev.mode_actions(S.words)
     return ev.ARG_CHOICES.get(kind or "", [])
 
 
@@ -569,15 +639,16 @@ def _open_rule_editor(line_no: int | None) -> None:
     _cond_set("re_c", t.cond)
     dpg.set_value("re_exit", t.exit)
     dpg.set_value("re_link", t.link)
-    dpg.set_value("re_mode", t.mode)
+    number = max(0, ev.mode_number(t.mode))
+    dpg.configure_item("re_mode", items=S.words if number < len(S.words) else [*S.words, t.mode])
+    dpg.set_value("re_mode", S.words[number] if number < len(S.words) else t.mode)
     held = set(t.mods if t.source in _BUTTONS else rule.when_mods)
     for i in range(MAX_MODIFIERS):
         shown = i < len(names)
         dpg.configure_item(f"re_mod_{i}", show=shown, label=names[i] if shown else "")
         dpg.set_value(f"re_mod_{i}", shown and names[i] in held)
     dpg.configure_item("re_nomods", show=not names)
-    for m in ev.MODES:
-        dpg.set_value(f"re_when_{m}", m in rule.when_modes)
+    _modes_put("re_when", rule.when_modes)
     for a in ev.AUDIO_STATES:
         dpg.set_value(f"re_audio_{a}", a in rule.when_audio)
     items = ev.cycle_items(rule.actions[0]) if len(rule.actions) == 1 else None
@@ -598,9 +669,11 @@ def _rule_ok() -> None:
         ev.Rule.parse(rule.trigger.text(), rule.value_text())    # a cycle of one, no button name ...
         ranges = _setting_ranges()
         for a in ev.flat_actions(rule.actions):
-            ev.check_action(a, ranges)                           # set:'s setting and range, when known
+            # set:'s setting and range, and the modes a rule may choose, when known
+            ev.check_action(a, ranges, S.words if S.words is ev.MODES_TEST or S.supported else None)
     except ev.EventsError as e:
         _set_status(f"Can't use this rule: {e}")
+        dpg.set_value("re_preview", f"Can't use this rule: {e}")     # the status is behind the editor
         return
     with S.lock:
         S.doc.set_rule(_edit_line, rule)
@@ -610,6 +683,14 @@ def _rule_ok() -> None:
 
 def _rule_test() -> None:
     job_test(_rule_from_editor().actions)
+
+
+def _stop_button() -> None:
+    """Beside Test now: while this window is open the app's other buttons can't be pressed, and in
+    TEST the radio can't stop the droid."""
+    dpg.add_button(label="Stop", width=70, callback=lambda: _stop_now())
+    with dpg.tooltip(dpg.last_item()):
+        dpg.add_text("Stops everything on the robot now (action: stop)")
 
 
 def _build_rule_editor() -> None:
@@ -655,9 +736,7 @@ def _build_rule_editor() -> None:
             dpg.add_text("(none defined - see the Modifiers tab)", tag="re_nomods", color=COL_DIM)
         dpg.add_text("Only in these modes (none ticked in a row = any):", color=COL_DIM)
         with dpg.group(horizontal=True):
-            dpg.add_text("mode:")
-            for m in ev.MODES:
-                dpg.add_checkbox(label=m, tag=f"re_when_{m}", callback=_preview)
+            _modes_build("re_when", _preview)
         with dpg.group(horizontal=True):
             dpg.add_text("sound mode:")
             with dpg.tooltip(dpg.last_item()):
@@ -685,6 +764,7 @@ def _build_rule_editor() -> None:
         with dpg.group(horizontal=True):
             dpg.add_button(label="OK", width=100, callback=_rule_ok)
             dpg.add_button(label="Test now", width=100, callback=_rule_test, tag="re_test")
+            _stop_button()
             with dpg.tooltip(dpg.last_item()):
                 dpg.add_text("Runs the actions on the robot now (the rule isn't saved).\n"
                              "A cycle runs its next action, each Test the next one.")
@@ -988,7 +1068,7 @@ def _act_entries() -> list[tuple[str, str]]:
                 entries.append((k, v))
     when = ev.format_when([dpg.get_item_label(f"ae_mod_{i}") for i in range(MAX_MODIFIERS)
                            if dpg.is_item_shown(f"ae_mod_{i}") and dpg.get_value(f"ae_mod_{i}")],
-                          [m for m in ev.MODES if dpg.get_value(f"ae_mode_{m}")],
+                          _modes_get("ae_mode")[0],
                           [a for a in ev.AUDIO_STATES if dpg.get_value(f"ae_audio_{a}")])
     if when:
         entries.append(("when", when))
@@ -1041,7 +1121,9 @@ def _open_activity_editor(name: str | None) -> None:
         dpg.set_value(f"ae_pick_{i}", picks[i][0] if i < len(picks) else "(none)")
         dpg.set_value(f"ae_w_{i}", picks[i][1] if i < len(picks) else 1)
     servos = {s.strip().lower() for s in act.get("servos").split(",")}
+    names = _joint_names()
     for i in range(1, 9):
+        dpg.configure_item(f"ae_s{i}", label=f"s{i} {names.get(f's{i}', '')}".strip())
         dpg.set_value(f"ae_s{i}", f"s{i}" in servos)
     for p, d in (("rest", 50), ("swing", 60), ("duty", 70), ("slew", 0), ("minActive", 1), ("intensity", 100)):
         try:
@@ -1062,8 +1144,7 @@ def _open_activity_editor(name: str | None) -> None:
         shown = i < len(mods)
         dpg.configure_item(f"ae_mod_{i}", show=shown, label=mods[i] if shown else "")
         dpg.set_value(f"ae_mod_{i}", shown and mods[i] in held)
-    for mo in ev.MODES:
-        dpg.set_value(f"ae_mode_{mo}", mo in modes)
+    _modes_put("ae_mode", modes)
     for a in ev.AUDIO_STATES:
         dpg.set_value(f"ae_audio_{a}", a in audio)
     dpg.set_value("ae_err", "")
@@ -1089,7 +1170,9 @@ def _activity_ok() -> None:
         return
     if kind == "action":
         try:
-            ev.check_action(dict(entries)["play"], _setting_ranges())   # set:'s value, step and range
+            # set:'s value, step and range; the modes an activity may choose
+            ev.check_action(dict(entries)["play"], _setting_ranges(),
+                            S.words if S.words is ev.MODES_TEST or S.supported else None)
         except ev.EventsError as e:
             dpg.set_value("ae_err", str(e))
             return
@@ -1150,7 +1233,7 @@ def _build_activity_editor() -> None:
                         dpg.add_input_int(tag=f"ae_w_{j}", width=90, default_value=1, min_value=1, max_value=100,
                                           min_clamped=True, max_clamped=True, callback=_act_preview)
         with dpg.group(tag="ae_grp_alive", show=False):
-            dpg.add_text("Servos (they move only in AUTO, within servo.sN.autoMin..autoMax):", color=COL_DIM)
+            dpg.add_text("Servos (they move only in AUTO, within their autoMin..autoMax):", color=COL_DIM)
             with dpg.group(horizontal=True):
                 for i in range(1, 9):
                     dpg.add_checkbox(label=f"s{i}", tag=f"ae_s{i}", callback=_act_preview)
@@ -1184,9 +1267,7 @@ def _build_activity_editor() -> None:
             dpg.add_input_int(tag="ae_seed", width=90, min_value=0, min_clamped=True, callback=_act_preview)
         dpg.add_text("Runs while (none ticked in a row = any):", color=COL_HEAD)
         with dpg.group(horizontal=True):
-            dpg.add_text("mode:")
-            for mo in ev.MODES:
-                dpg.add_checkbox(label=mo, tag=f"ae_mode_{mo}", callback=_act_preview)
+            _modes_build("ae_mode", _act_preview)
         with dpg.group(horizontal=True):
             dpg.add_text("sound mode:")
             for a in ev.AUDIO_STATES:
@@ -1202,6 +1283,7 @@ def _build_activity_editor() -> None:
         with dpg.group(horizontal=True):
             dpg.add_button(label="OK", width=100, callback=_activity_ok)
             dpg.add_button(label="Test now", width=100, callback=_activity_test)
+            _stop_button()
             with dpg.tooltip(dpg.last_item()):
                 dpg.add_text("Runs the action (or the first sequence, or the bank's next file) now.")
             dpg.add_button(label="Cancel", width=100, callback=lambda: dpg.configure_item("act_editor", show=False))
@@ -1224,7 +1306,7 @@ def _rebuild_activities(doc, problems) -> None:
         for name, act in acts.items():
             with dpg.table_row():
                 dpg.add_text(name, color=COL_BAD if name in bad else COL_TEXT)
-                dpg.add_text(act.describe(), wrap=700)
+                dpg.add_text(act.describe(S.words), wrap=700)
                 if name in bad:
                     with dpg.tooltip(dpg.last_item()):
                         dpg.add_text(bad[name], wrap=500)
@@ -1276,7 +1358,7 @@ def _rebuild_rules(doc, problems, loose, supported, loaded) -> None:
         dpg.add_table_column(label="", width_fixed=True, init_width_or_weight=230)
         section_comment = ""
         # buttons / modifiers the file doesn't define; set:'s setting and range (connected)
-        unknown = doc.rule_problems(_setting_ranges())
+        unknown = doc.rule_problems(_setting_ranges(), S.words if supported else None)
         for n, l in doc.rules():
             # The comment line just above a rule is shown as its heading
             prev = doc.lines[n - 2].raw.strip() if n >= 2 else ""
@@ -1293,11 +1375,11 @@ def _rebuild_rules(doc, problems, loose, supported, loaded) -> None:
                     dpg.add_text("(can't read this line)", color=COL_BAD)
                     dpg.add_text("")
                 else:
-                    dpg.add_text(l.rule.trigger.describe(), color=COL_BAD if problem else COL_TEXT)
+                    dpg.add_text(l.rule.trigger.describe(S.words), color=COL_BAD if problem else COL_TEXT)
                     with dpg.tooltip(dpg.last_item()):
                         dpg.add_text(l.raw.strip())
                     dpg.add_text(", ".join(ev.describe_action(a) for a in l.rule.actions))
-                    dpg.add_text(l.rule.describe_when(), color=COL_DIM)
+                    dpg.add_text(l.rule.describe_when(S.words), color=COL_DIM)
                 with dpg.group(horizontal=True):
                     dpg.add_text("", tag=f"ev_fired_{id(l)}", color=COL_FIRED)
                     if problem:
@@ -1467,6 +1549,7 @@ def _text_apply() -> None:
     with S.lock:
         S.doc = ev.EventsDoc(text if text.endswith("\n") else text + "\n")
         S.loaded = True
+        _words_for_file()
     _changed()
 
 

@@ -1,6 +1,7 @@
 """Headless REPL for the <K...> protocol - smoke test and scripting. Works
 against any robot in the family (RX-80B, Orchestron, T4-IMU); the connected
-robot's profile is auto-detected after the param sweep.
+robot's profile is auto-detected after the param sweep, from what it says in <KP> (Orchestron
+2.47.0+) or from its settings.
 
     py cli.py --list                 list serial ports
     py cli.py --port COM5            connect over USB
@@ -45,6 +46,32 @@ from version import __version__
 def on_telemetry(fr) -> None:
     fields = ", ".join(f"{k}={v:g}" for k, v in fr.raw.items() if k not in ("ms", "mode", "mask"))
     print(f"  [KT] mode={fr.mode_name}  {fields}")
+
+
+# What a robot this version doesn't know isn't asked: only its settings are sure to mean the same
+_NOT_SETTINGS = ("kt", "stream", "mtp", "actions", "action", "texts", "settext")
+
+
+def leave_test(bot: RobotClient) -> None:
+    """Quitting while the robot is in TEST (Orchestron 2.47.0+), where its radio can't stop it:
+    offer IDLE first. With nobody to ask, only say so."""
+    test = getattr(profiles.active, "TEST_MODE", None)
+    if test is None or not bot.is_open:
+        return
+    try:
+        if bot.snapshot().raw.get("mode") != test:
+            return
+        print("The droid is in TEST: its radio is off and can't stop it.")
+        if input("Go to IDLE before disconnecting? [Y/n] ").strip().lower() not in ("n", "no"):
+            ok, msg = bot.run_action("mode:idle")
+            print("IDLE" if ok else f"FAILED, it is still in TEST: {msg}")
+            return
+    except (EOFError, KeyboardInterrupt):
+        print()
+    except ProtocolError as e:
+        print(f"! can't tell whether the droid is in TEST: {e}")
+        return
+    print("It stays in TEST. Reconnect to leave it.")
 
 
 def main() -> int:
@@ -120,10 +147,15 @@ def main() -> int:
     print("Loading parameter map ...", end=" ", flush=True)
     t0 = time.time()
     bot.refresh_params()
-    print(f"{len(bot.params)} keys in {time.time() - t0:.1f}s - profile: {profiles.active.NAME}")
+    print(f"{len(bot.params)} keys in {time.time() - t0:.1f}s - profile: {profiles.active.NAME}"
+          + (f" on {bot.who.board}" if bot.who is not None and bot.who.board else ""))
+    settings_only = getattr(profiles.active, "SETTINGS_ONLY", "")
+    if settings_only:
+        print(settings_only)
     print("Type 'q' to quit, or a command (see --help).")
 
-    bot.set_telemetry_handler(on_telemetry)
+    if not settings_only:
+        bot.set_telemetry_handler(on_telemetry)
 
     while True:
         try:
@@ -138,6 +170,8 @@ def main() -> int:
         try:
             if cmd in ("q", "quit", "exit"):
                 break
+            elif settings_only and cmd in _NOT_SETTINGS:
+                print(f"! {settings_only}")
             elif cmd == "ping":
                 print(bot.ping())
             elif cmd == "count":
@@ -214,6 +248,7 @@ def main() -> int:
         except (ProtocolError, IndexError, ValueError) as e:
             print(f"! {e}")
 
+    leave_test(bot)
     bot.stream(0)
     bot.close()
     return 0

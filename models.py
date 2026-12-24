@@ -107,6 +107,12 @@ class TelemetryFrame:
     def mode_name(self) -> str:
         return profiles.active.MODE_NAMES.get(int(self.raw.get("mode", -1)), "?")
 
+    @property
+    def status(self) -> int | None:
+        """What the droid is doing (Orchestron 2.47.0+, telemetry 0x40000); None = not in the frame."""
+        v = self.raw.get(getattr(profiles.active, "STATUS_FIELD", ""))
+        return None if v is None or v != v else int(v)
+
 
 @dataclass
 class ProfilerStatus:

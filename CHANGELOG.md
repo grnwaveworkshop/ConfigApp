@@ -10,6 +10,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.0] - 2026-12-24
+
+Orchestron 2.47.0 (link format 1), beside everything the app talked to before. Tested against simulated
+robots (2.47.0's answers checked with the firmware's own code), not yet on a droid.
+
+### Added
+- **The robot says who it is.** From Orchestron 2.47.0 on, `<KP>` carries its link format, program, board
+  and features; the app goes by those, not by the settings' names (a 2.47.0 Orchestron has a `joint` page
+  and is not a CanBench). The tabs follow the features. A robot with a newer link format, or a program the
+  app doesn't know, gets its settings pages only, and a line that says why. `cli.py` and `bridge.py` too.
+- **TEST** (was MANUAL): only the link controls the droid, its radio is off and can't stop it. A banner with
+  **Stop** and **IDLE** stays above every tab; both go out at once, not behind an upload. Disconnecting,
+  closing the window or quitting `cli.py` asks to go to IDLE first, and a lost link says the droid is still
+  in TEST. The mode is read once a second (BLE: every 3 s) while no telemetry runs.
+- **Status** beside the mode (OFF, ON, FOLLOWING, FAULT, SWEEP, PARKING, PLAYING, AUTO, E-STOP), and the
+  mode AUTONOMOUS.
+- **Joint names** (`joint.sN.name`) beside s1-s8 on the `joint` page, the Dashboard and in the activity editor.
+- Events tab: the modes `test` and `autonomous` as trigger and condition. `mode:test` is not offered as an
+  action (the droid takes it over the link only). A **Stop** button beside **Test now**, and a refused OK
+  says why in the rule editor itself.
+- `sim_orchestron.py`: a simulated Orchestron, 2.46.0 or 2.47.0.
+
+### Changed
+- `mode:manual` and `mode:test`, and `servo.*` and `joint.*` settings, are the same thing in pins, the Pad,
+  the Actions box and `cli.py`: each robot gets its own word, and what is stored stays as it was written.
+- Events tab: `mode.manual` and `mode.test` are both read, and shown in the connected robot's word. Saving a
+  file to 2.46.0 or older writes `mode.manual` and `servo.*` in it; for 2.47.0 it stays as it is.
+- Uploads to 2.47.0+ go 61 bytes at a time (28 before). A message longer than the robot reads (127
+  characters, Orchestron up to 2.46.0: 63) is refused with a reason; before, it got no answer.
+- Incoming lines may be 2048 characters (was 512; a longer telemetry line was dropped).
+
+### Fixed
+- `cli.py`'s `kt` always timed out: its answer went to the telemetry stream.
+- A page's open sub-tab stays open when a text setting on it changes.
+
 ## [0.32.2] - 2026-12-23
 
 ### Changed

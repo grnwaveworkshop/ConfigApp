@@ -1,4 +1,4 @@
-"""Orchestron profile.
+"""Orchestron profile, firmware up to 2.46.0 (2.47.0+: orchestron1.py).
 
 See d:\\OneDrive\\Projects\\Electronics\\Software\\Orchestron\\src\\CommandProtocol.cpp
 for the firmware side of this telemetry layout.
@@ -41,6 +41,8 @@ TELEMETRY_MASK_IMPLEMENTED = 0x01 | 0x04 | 0x08 | 0x10 | 0x40 | 0x80
 TELEMETRY_MIN_FW: dict[int, int] = {0x40: 22702}
 
 MODE_NAMES: dict[int, str] = {0: "IDLE", 1: "MANUAL", 2: "CONTROL", 3: "AUTO"}
+MODE_WORD = "manual"        # mode 1 in <KA,mode:...>: this firmware doesn't know "test"
+FRAME_MAX = 63              # characters it reads in a frame; a longer one gets no reply
 
 # Dashboard Controls panel (app 0.7.0): action commands shown as buttons when the firmware
 # lists actions (<KA>). Only the default - pins/unpins are saved per robot on the PC.

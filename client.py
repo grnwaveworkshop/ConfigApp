@@ -5,21 +5,26 @@ Orchestron, or T4-IMU without knowing which in advance.
     bot.open(); bot.ping()
     bot.refresh_params()               # {key: ParamInfo} via <KC> + <KN##> sweep,
                                         # also auto-detects the robot profile
+    bot.who                            # what <KP> said: version, and format, name, board,
+                                        # features from firmware of the new kind
     bot.set("hero.elbowHome", 95)      # live - takes effect immediately, no reboot
     bot.save()                         # <KW> -> config.ini on SD
 
-See profiles/__init__.py: refresh_params() sets `profiles.active` based on
-which key prefixes are present, so models.py decodes telemetry/scale correctly
-without the caller having to say which robot this is.
+See profiles/__init__.py: refresh_params() sets `profiles.active` from what the
+robot says in <KP> (Orchestron 2.47.0+) or else from which key prefixes are present,
+so models.py decodes telemetry/scale correctly without the caller having to say
+which robot this is.
 """
 from __future__ import annotations
 
 import zlib
 from collections.abc import Callable
 
+import compat
 import models
 import profiles
 from models import BoardAuto, BoardTakes, JointInfo, ParamInfo, ProfilerStatus, ProfileSection, TelemetryFrame, TextInfo
+from profiles.identity import FRAME_MAX, WRITE_CHUNK, WRITE_CHUNK_OLD, Identity
 from protocol import CATEGORY, Protocol, ProtocolError, split_frame
 from transport import Transport
 
@@ -34,7 +39,6 @@ FILE_ERRORS = {
     6: "writing the SD card failed (the old file was kept)",
 }
 RELOAD_TIMEOUT_S = 14.0 # <KL>: CanBench answers once every joint has let go (releaseMs <= 10 s, + 2 s until still)
-WRITE_CHUNK = 28        # bytes per <KFW,hex>: the firmware reads at most 63 characters a frame
 KI_CHANNELS = 24        # channel values in a <KI> reply; 2.36.0+ sends the buttons held after them
 
 
@@ -44,6 +48,7 @@ class RobotClient:
         self.proto = Protocol(transport)
         self.params: dict[str, ParamInfo] = {}
         self.params_by_id: dict[int, ParamInfo] = {}
+        self.who: Identity | None = None        # from ping()
 
     # -- lifecycle ---------------------------------------------------------- #
     def open(self) -> None:
@@ -58,11 +63,23 @@ class RobotClient:
 
     # -- primitives --------------------------------------------------------- #
     def ping(self) -> int:
-        """Returns the firmware version as a compact int: 2.7.0 -> 20700."""
+        """Returns the firmware version as a compact int: 2.7.0 -> 20700. The rest of <KP>
+        goes to `who`, and sets how long a frame to this robot may be."""
         tag, args = split_frame(self.proto.request(f"{CATEGORY}P"))
         if not tag.startswith(CATEGORY + "P") or not args:
             raise ProtocolError(f"bad ping reply: {tag},{args}")
-        return int(args[0])
+        try:
+            self.who = Identity.parse(args)
+        except ValueError as e:
+            raise ProtocolError(f"bad ping reply: {tag},{args}") from e
+        self._set_frame_max()
+        return self.who.version
+
+    def _set_frame_max(self) -> None:
+        """The longest frame this robot reads. Older firmware: its profile's, once known; None
+        (CanBench, RX-80B, T4-IMU) = not checked."""
+        new = self.who is not None and self.who.new_kind
+        self.proto.frame_max = FRAME_MAX if new else getattr(profiles.active, "FRAME_MAX", None)
 
     def count(self) -> int:
         tag, args = split_frame(self.proto.request(f"{CATEGORY}C"))
@@ -171,11 +188,16 @@ class RobotClient:
             out.append((args[0], args[1], args[2]))
         return out
 
+    def command_for(self, command: str) -> str:
+        """An action in this robot's words: mode:manual is mode:test from Orchestron 2.47.0 on, and
+        servo.* settings are joint.*. A pin or a Pad button may hold either."""
+        return compat.command_for(command.strip(), getattr(profiles.active, "MODE_WORD", None), self.params)
+
     def run_action(self, command: str) -> tuple[bool, str]:
         """<KA,command> - run one action, in the robot's buttons.ini vocabulary
         ("rec:toggle", "seq:wave", "mode:control", "stop", "wavA:12" ...).
         Returns (ok, message), e.g. (True, "REC 0:00 / 10:00")."""
-        command = command.strip()
+        command = self.command_for(command)
         if not command or any(c in command for c in "<>"):
             raise ProtocolError("an action can't be empty or contain < >")
         tag, args = split_frame(self.proto.request(f"{CATEGORY}A,{command}", timeout=3.0))
@@ -386,12 +408,13 @@ class RobotClient:
         """<KFO> / <KFW>... / <KFC>: upload a file. The robot keeps it in RAM until all of it has
         arrived with the right CRC, then writes it (keeping the old one as NAME.bak). Raises
         ProtocolError if anything goes wrong - the file on the card is then unchanged."""
+        chunk = WRITE_CHUNK if self.who is not None and self.who.new_kind else WRITE_CHUNK_OLD
         self._file_request(f"{CATEGORY}FO,{name},{len(data)}")
         try:
-            for i in range(0, len(data), WRITE_CHUNK):
-                self._file_request(f"{CATEGORY}FW,{data[i:i + WRITE_CHUNK].hex()}")
+            for i in range(0, len(data), chunk):
+                self._file_request(f"{CATEGORY}FW,{data[i:i + chunk].hex()}")
                 if progress:
-                    progress(min(i + WRITE_CHUNK, len(data)), len(data))
+                    progress(min(i + chunk, len(data)), len(data))
             self._file_request(f"{CATEGORY}FC,{zlib.crc32(data):08x}", timeout=5.0)
         except ProtocolError:
             try:
@@ -459,10 +482,12 @@ class RobotClient:
 
     # -- param map ---------------------------------------------------------- #
     def refresh_params(self) -> dict[str, ParamInfo]:
-        """Sweep <KN0..N-1> and auto-detect the robot profile from the key
-        prefixes seen (see profiles.detect()). Can take a moment on a slow
-        link with ~200+ keys - the app should show progress rather than
-        appear hung."""
+        """Sweep <KN0..N-1> and auto-detect the robot profile from <KP>, or on
+        older firmware from the key prefixes seen (see profiles.detect()). Can
+        take a moment on a slow link with ~200+ keys - the app should show
+        progress rather than appear hung."""
+        if self.who is None:
+            self.ping()              # joint.* alone would make a 2.47 Orchestron a CanBench
         n = self.count()
         params: dict[str, ParamInfo] = {}
         by_id: dict[int, ParamInfo] = {}
@@ -482,13 +507,15 @@ class RobotClient:
         self.params_by_id = by_id
         models.FW_SCALE.clear()
         models.FW_SCALE.update({k: p.fw_scale for k, p in params.items() if p.fw_scale})
-        profiles.active = profiles.detect({p.group for p in params.values()})
+        profiles.active = profiles.detect({p.group for p in params.values()}, self.who)
+        self._set_frame_max()
         return params
 
     # -- telemetry ---------------------------------------------------------- #
     def snapshot(self) -> TelemetryFrame:
-        """<KT> - one frame, all implemented groups."""
-        _tag, args = split_frame(self.proto.request(f"{CATEGORY}T"))
+        """<KT> - one frame, all implemented groups. It goes to the caller, not to the telemetry
+        handler (with a stream running, it is the stream's next frame)."""
+        _tag, args = split_frame(self.proto.request_telemetry())
         return TelemetryFrame.parse(args)
 
     def stream(self, hz: int, mask: int | None = None) -> None:
@@ -512,7 +539,8 @@ class RobotClient:
     def _to_id(self, key_or_id: str | int) -> int:
         if isinstance(key_or_id, int):
             return key_or_id
-        info = self.params.get(key_or_id)
+        name = compat.find_key(key_or_id, self.params)
+        info = self.params.get(name) if name is not None else None
         if info is None:
             raise ProtocolError(f"unknown key '{key_or_id}' (refresh_params first?)")
         return info.id
