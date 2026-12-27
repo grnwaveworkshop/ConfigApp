@@ -11,6 +11,13 @@ Owns no connection: attach() it to a RobotClient that is already open. It keeps
     where it has got to when targets stop for safety.hostTimeoutMs (500 ms), which would otherwise
     stop a long move partway once the slider stops; now only a dead ConfigApp or USB link does.
 Enable clears both, so a pose from before can never move a joint that was just switched on.
+In CanBench's gravity hold (0.10.0+) the joints it has take no targets: they are pushed by hand. None is
+kept for them either, or the keep-alive would take them back to it once the hold ends (held_mask).
+With arm.hold.auto = 1 (CanBench 0.12.0+) joints go into the hold by themselves after each move, and a new
+target takes them out for the next one. The robot takes a target repeated within 0.5 s for the keep-alive it
+is and leaves a held joint where it was pushed; later than that it is a command. So a joint's stored target
+goes as soon as the robot doesn't take it, and one not sent for REPEAT_S goes out only after asking which
+joints are held.
 Listeners (add_listener) get every telemetry frame: takes.TakeRecorder records from them. The
 target rate is `target_hz` (TARGET_HZ; takes.TakePlayer raises it while it plays), and the
 telemetry rate the app last asked for is kept (note_stream / stream_setting) so a take can put
@@ -33,9 +40,13 @@ TARGET_HZ = 25              # most target frames per second (the robot's limiter
 KEEPALIVE_S = 0.2           # resend the last pose this often while enabled (robot host timeout 0.5 s)
 TABLE_REFRESH_S = 2.0
 MODE_ESTOP = "e-stop"       # CanBench 0.9.2+: holding with torque on until Clear faults
+MODE_HOLD = "hold"          # CanBench 0.10.0+: gravity hold, some joints give way to a push and stay there
+HOLD_KEY = "arm.hold.maxVel"    # a robot with this setting has the gravity hold
+HOLD_AUTO_KEY = "arm.hold.auto"     # CanBench 0.12.0+: 1 = into the hold by itself, out of it for a target
+REPEAT_S = 0.35             # a target sent again within this is a keep-alive to the robot (its limit: 0.5 s)
 STATES = {0: "off", 1: "no reply", 2: "ready", 3: "enabled", 4: "fault", 5: "bad config"}
 MODES = {0: "idle", 1: "enabled", 2: "live", 3: "fault", 4: "sweep", 5: "park", 6: "play", 7: "auto",
-         8: "e-stop"}   # CanBench's; others: the profile's
+         8: "e-stop", 9: "hold"}   # CanBench's; others: the profile's
 
 
 def _setting(bot: RobotClient | None, key: str | None) -> float | None:
@@ -53,10 +64,14 @@ class JointLink:
         self._last_pose: list[float | None] | None = None   # the pose the robot has, for keep-alive
         self._send_lock = threading.Lock()    # worker's take-and-send vs enable
         self._last_sent = 0.0
+        self._sent: dict[int, tuple[int, float]] = {}   # joint index -> its last target (deg x10), when
         self._table: list[JointInfo] = []
         self._count = 0
         self._mask = 0
         self._mode = 0
+        self._held = 0                # joints in the gravity hold (bit 0 = joint 1), as last asked
+        self._held_known = True       # False from the hold starting until the robot has said which joints
+        self._changes = 0             # counts mode changes and actions: a table read across one is old
         self._frame: TelemetryFrame | None = None
         self._frame_t = 0.0
         self._table_t = 0.0
@@ -87,10 +102,12 @@ class JointLink:
             self._count, self._mask, self._mode = info
             self._pending = None
             self._last_pose = None
+            self._held, self._held_known = 0, True
             # CanBench's modes are its own (enabled, live, sweep...); another robot with joints
             # reports its operating mode (RX-80B: idle, manual, control, auto)
             own = hasattr(prof, "JOINTS") and prof.NAME != "CanBench"
             self._modes = {k: v.lower() for k, v in prof.MODE_NAMES.items()} if own else MODES
+            self._held_known = self._modes.get(self._mode) != MODE_HOLD
         self.refresh_table()
         return True
 
@@ -113,9 +130,105 @@ class JointLink:
         with self._lock:
             return self._modes.get(self._mode) == MODE_ESTOP
 
+    @property
+    def can_hold(self) -> bool:
+        """The robot has the gravity hold (CanBench 0.10.0+)."""
+        with self._lock:
+            return self._bot is not None and HOLD_KEY in self._bot.params
+
+    @property
+    def held_mask(self) -> int:
+        """Joints in the gravity hold (bit 0 = joint 1). Not the mode's to say: with J1 parking the mode is
+        "park" while J5 is still held."""
+        with self._lock:
+            return self._held
+
+    @property
+    def auto_hold(self) -> bool:
+        """arm.hold.auto = 1: joints go into the gravity hold by themselves, and a target moves a held one."""
+        with self._lock:
+            p = self._bot.params.get(HOLD_AUTO_KEY) if self._bot is not None else None
+            return p is not None and p.value != 0
+
+    @property
+    def push_only_mask(self) -> int:
+        """Held joints that no target moves (bit 0 = joint 1): all of them, unless arm.hold.auto = 1."""
+        with self._lock:
+            return 0 if self.auto_hold else self._held
+
+    def _set_mode(self, mode: int) -> None:
+        """Under self._lock. The gravity hold starting (from here, the Pad, a button on the robot) drops
+        the poses: a joint pushed somewhere else must not go back to one when the hold ends. With
+        arm.hold.auto it starts after every move, maybe while another joint still moves: only the held
+        joints' targets go, once the robot has said which (_ask_held)."""
+        if mode == self._mode:
+            return
+        self._mode = mode
+        if self.auto_hold:
+            self._held_known = False
+            self._changes += 1
+            self._wake.set()
+            return
+        if self._modes.get(mode) == MODE_HOLD:
+            self._pending = None
+            self._last_pose = None
+            self._held_known = False
+        elif not self._held:
+            return
+        self._changes += 1
+        self._table_t = 0.0
+        self._wake.set()
+
+    def _got_held(self, held: int, last: list[float | None] | None) -> None:
+        """Under self._lock: the robot said which joints are held; what they were sent before is void.
+        `last` is the pose from before asking."""
+        if not self.auto_hold:
+            poses = [self._pending, self._last_pose]
+        else:       # one not sent yet is a new command, and so is a pose sent since asking
+            poses = [self._last_pose] if self._last_pose is last else []
+        for pose in poses:
+            for i in range(len(pose or [])):
+                if held >> i & 1:
+                    pose[i] = None
+        self._held, self._held_known = held, True
+
+    def _ask_held(self, bot: RobotClient) -> bool:
+        """Ask only which joints are held (the worker, arm.hold.auto). False = still not known."""
+        with self._lock:
+            changes, last = self._changes, self._last_pose
+        try:
+            held = bot.gravity_hold()
+        except ProtocolError as e:
+            self.last_error = str(e)
+            return False
+        with self._lock:
+            if self._bot is not bot or changes != self._changes:
+                return False
+            self._got_held(held, last)
+        return True
+
+    def _stale(self) -> bool:
+        """The next keep-alive has a target the robot would take for a new command (arm.hold.auto)."""
+        with self._lock:
+            return (self.auto_hold and self._pending is None and self._last_pose is not None and self._mask != 0
+                    and any(d is not None and not self._repeats(i, d) for i, d in enumerate(self._last_pose)))
+
+    def _repeats(self, i: int, deg: float) -> bool:
+        """Under self._lock: to the robot this target only repeats joint index i's last one."""
+        d10, t = self._sent.get(i, (0, 0.0))
+        return d10 == round(deg * 10) and time.time() - t <= REPEAT_S
+
+    def _touch(self) -> None:
+        """Something was asked of the joints: read the table again, now."""
+        with self._lock:
+            self._changes += 1
+            self._table_t = 0.0
+        self._wake.set()
+
     def detach(self) -> None:
         with self._lock:
             self._bot = None
+            self._held, self._held_known = 0, True
             self._table = []
             self._count = 0
             self._frame = None
@@ -136,7 +249,7 @@ class JointLink:
         with self._lock:
             self._frame = fr
             self._frame_t = time.time()
-            self._mode = int(fr.raw.get("mode", self._mode))
+            self._set_mode(int(fr.raw.get("mode", self._mode)))
             states = tuple(int(fr.raw.get(f"st{k}", -1)) for k in range(1, self._count + 1))
             changed = states != self._states
             self._states = states
@@ -172,6 +285,7 @@ class JointLink:
     def refresh_table(self) -> None:
         with self._lock:
             bot, n = self._bot, self._count
+            changes, last = self._changes, self._last_pose
         if bot is None:
             return
         try:
@@ -179,20 +293,30 @@ class JointLink:
             rows = [bot.joint(i) for i in range(1, n + 1)]
             # <KJN> only where the profile says the robot has it (RX-80B would time out on it)
             names = bot.joint_names() if getattr(profiles.active, "JOINT_NAMES", False) else []
+            held = bot.gravity_hold() if HOLD_KEY in bot.params else 0
         except ProtocolError as e:
             self.last_error = str(e)
             return
         for r in rows:
             r.name = names[r.n - 1] if r.n <= len(names) else ""
         with self._lock:
-            if head:
-                self._count, self._mask, self._mode = head
+            if self._bot is not bot:
+                return
             self._table = rows
+            if changes != self._changes:        # the mode changed, or an action went out, meanwhile
+                self._table_t = 0.0             # read it again
+                self._wake.set()
+                return
+            if head:
+                self._count, self._mask = head[0], head[1]
+                self._set_mode(head[2])
+            self._got_held(held, last)
             self._table_t = time.time()
 
     # -- commands -------------------------------------------------------------- #
     def set_targets(self, degrees: list[float | None]) -> None:
-        """Newest pose wins: replaces any pose not sent yet. None = leave that joint alone."""
+        """Newest pose wins: replaces any pose not sent yet. None = leave that joint alone. A joint in the
+        gravity hold takes none, unless arm.hold.auto = 1: then it leaves the hold for the move."""
         with self._lock:
             if self._bot is None:
                 return
@@ -200,6 +324,19 @@ class JointLink:
                 self._pending = None
                 self._last_pose = None
                 return
+            if self.auto_hold:
+                moved = self._held & sum(1 << i for i, d in enumerate(degrees)
+                                         if d is not None and not self._repeats(i, d))
+                if moved:
+                    self._held &= ~moved
+                    self._changes += 1          # an answer already on its way still has them held
+                held = 0
+            else:
+                held = self._held if self._held_known else -1   # which ones isn't known yet: none moves
+            if held:
+                degrees = [None if held >> i & 1 else d for i, d in enumerate(degrees)]
+                if all(d is None for d in degrees):
+                    return
             if self._pending is None:
                 self._pending = list(degrees)
             else:   # merge: a joint not mentioned now keeps its still-unsent value
@@ -276,20 +413,22 @@ class JointLink:
 
     # Actions that only read: everything else changes what the joints do (home, sweep, stop,
     # zero, enable, clear...), so the keep-alive must not resend the last slider pose after them
+    # ("hold" alone reads too, but hold:on and hold:off don't: see action())
     _READ_ONLY_ACTIONS = ("status", "scan", "dump", "param", "crash", "send",
                           "drive")     # the wheels (drive_page.py): leave the joints' pose alone
 
     def action(self, command: str) -> tuple[bool, str]:
         bot = self._need()
-        if command.startswith(self._READ_ONLY_ACTIONS):
+        if command == "hold" or command.startswith(self._READ_ONLY_ACTIONS):
             ok, msg = bot.run_action(command)
+            self._table_t = 0.0
+            self._wake.set()
         else:
             # under the send lock, so a keep-alive the worker already took can't land after it
             with self._send_lock:
                 self._drop_pose()
                 ok, msg = bot.run_action(command)
-        self._table_t = 0.0
-        self._wake.set()
+            self._touch()
         return ok, msg
 
     def param(self, key: str) -> tuple[int, int, int] | None:
@@ -381,13 +520,17 @@ class JointLink:
             age = time.time() - self._frame_t if self._frame_t else None
             connected = self._bot is not None and self._bot.is_open
             modes = self._modes
+            held = self._held
             bot = self._bot
         prof = profiles.active
         vel_keys = getattr(prof, "JOINT_SPEED_KEYS", {})
         acc_keys = getattr(prof, "JOINT_ACC_KEYS", {})
         joints = []
+        push_only = self.push_only_mask
         for r in rows:
             j = {"n": r.n, "label": r.label, "name": r.name, "state": r.state, "stateName": STATES.get(r.state, "?"),
+                 "held": bool(held >> (r.n - 1) & 1),           # gravity hold: it gives way to a push
+                 "pushOnly": bool(push_only >> (r.n - 1) & 1),  # ... and no target moves it
                  "pos": r.pos, "sp": r.goal, "goal": r.goal, "min": r.vmin, "max": r.vmax, "home": r.home,
                  "note": r.note,
                  "torque": None, "temp": None,
@@ -409,7 +552,7 @@ class JointLink:
             j["enabled"] = j["state"] == 3
             joints.append(j)
         return {"connected": connected, "count": count, "mode": mode, "modeName": modes.get(mode, "?"),
-                "telemetryAge": age, "joints": joints, "error": self.last_error}
+                "autoHold": self.auto_hold, "telemetryAge": age, "joints": joints, "error": self.last_error}
 
     # -- worker ---------------------------------------------------------------- #
     def _worker(self) -> None:
@@ -426,6 +569,8 @@ class JointLink:
             if gap > 0:
                 time.sleep(gap)
             with self._send_lock:
+                if self._stale() and not self._ask_held(bot):
+                    continue                # pushed meanwhile? Not known: nothing is sent again yet
                 with self._lock:
                     pose, self._pending = self._pending, None
                     keepalive = False
@@ -434,10 +579,17 @@ class JointLink:
                         self._last_pose = [d if d is not None else o for d, o in zip(pose, last)]
                     elif (self._last_pose is not None and self._mask
                           and time.time() - self._last_sent >= KEEPALIVE_S):
-                        pose, keepalive = list(self._last_pose), True
+                        if any(d is not None for d in self._last_pose):
+                            pose, keepalive = list(self._last_pose), True
+                        else:
+                            self._last_pose = None      # every joint in it was held since
+                    if pose is not None:
+                        now = time.time()
+                        self._sent.update((i, (round(d * 10), now)) for i, d in enumerate(pose) if d is not None)
                 if pose is not None:
                     try:
-                        bot.joint_targets(pose)
+                        took = bot.joint_targets(pose)
+                        self._not_taken(pose, took)
                         if keepalive:
                             self.keepalives_sent += 1
                         else:
@@ -446,5 +598,21 @@ class JointLink:
                         self.last_error = ""
                     except ProtocolError as e:
                         self.last_error = str(e)
+            with self._lock:
+                ask = self.auto_hold and not self._held_known
             if time.time() - self._table_t > TABLE_REFRESH_S:
                 self.refresh_table()
+            elif ask:
+                self._ask_held(bot)
+
+    def _not_taken(self, pose: list[float | None], took: int) -> None:
+        """arm.hold.auto: a joint that didn't take its target is held (or parking, off, e-stopped). The
+        target goes: sent again later, it would pull the joint back from where it was pushed."""
+        with self._lock:
+            if not self.auto_hold or self._last_pose is None:
+                return
+            for i, d in enumerate(pose):
+                if d is not None and not took >> i & 1:
+                    self._last_pose[i] = None
+                    if not self._held >> i & 1:
+                        self._held_known = False

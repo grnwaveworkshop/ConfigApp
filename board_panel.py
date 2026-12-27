@@ -8,6 +8,8 @@ Shown only when the robot answers <KJR> (joint_link.JointLink.board_takes). Rows
 - Auto (CanBench 0.9.0+, <KJA>): alive motion run by the board itself, no PC needed once it
   starts: the style, Start AUTO / AUTO off (auto:on,N / auto:off), Size and Pace (arm.auto.amount
   and pace, set live: the board eases to them).
+- Hold (CanBench 0.10.0+): the gravity hold (hold:on / hold:off): the joints with torque on and a slip
+  torque (arm.hold.jNSlip) stay up, give way to a push and stay where they are put, to pose the arm by hand.
 - Card: list the card (torque off: the board refuses a folder scan while a joint holds), download
   a take (takes/<robot>/board_REC_NNN.csv, next to the PC's own takes) or a log
   (takes/<robot>/logs/), or play a take on the board (play:REC_NNN).
@@ -195,6 +197,21 @@ def build() -> None:
                              "under arm.auto.maxVel and maxAcc.")
             dpg.add_spacer(width=10)
             dpg.add_text("", tag="bp_auto_status", color=(150, 200, 255))
+        with dpg.group(horizontal=True, tag="bp_hold_row", show=False):
+            dpg.add_text("Hold: ", color=(160, 160, 160))
+            dpg.add_button(label=HOLD_START, tag="bp_hold_btn", width=150, callback=_on_hold)
+            with dpg.tooltip(dpg.last_item()):
+                dpg.add_text("The arm holds itself up while you push it to a pose, and it stays there. Torque on\n"
+                             "first. Only joints with a slip torque give way (arm.hold.jNSlip on the Config tab,\n"
+                             "N.m; 0 = stiff), no faster than arm.hold.maxVel; the others hold stiff.\n"
+                             "A joint too heavy for its slip torque is refused; one that is close to it can sink\n"
+                             "slowly: keep a hand on the arm. Held joints ignore the sliders, unless arm.hold.auto = 1:\n"
+                             "then joints go into the hold by themselves after each move, sliders, Home and Play\n"
+                             "move them, and ending it here (or Stop) keeps them stiff until the next move.\n"
+                             "Then: Save pose as preset (Pad tab), or Record. Ending it holds the pose stiff.\n"
+                             "Stop, Home, Park, a sweep, a play, AUTO, Torque on, E-STOP or a fault end it too.")
+            dpg.add_spacer(width=10)
+            dpg.add_text("", tag="bp_hold_status", color=(150, 200, 255))
         with dpg.group(horizontal=True):
             dpg.add_text("Card: ", color=(160, 160, 160))
             dpg.add_combo([], tag="bp_card", width=220)
@@ -320,6 +337,27 @@ def auto_status_text(a) -> str:
     it runs (the summary says the same)."""
     say = a.msg if a.msg and not (a.on and a.msg.startswith("started")) else ""
     return a.summary() + (f"   ·   {say}" if say else "")
+
+
+# --------------------------------------------------------------------------- gravity hold
+HOLD_START, HOLD_END = "Start gravity hold", "End gravity hold"
+
+
+def _on_hold(*_a) -> None:
+    _action("hold:off" if S.link.held_mask else "hold:on")      # refused: the robot says why
+
+
+def hold_status_text(snap: dict) -> str:
+    """The Hold row's status, from JointLink.snapshot()."""
+    def names(js: list[dict]) -> str:
+        return ", ".join(f"J{j['n']}" for j in js)
+    on = [j for j in snap["joints"] if j["enabled"]]
+    held = [j for j in on if j["held"]]
+    if not held:
+        return ("off" + (": back by itself after the next move" if snap["autoHold"] else "")) if on else \
+            "off (torque on first)"
+    stiff = [j for j in on if not j["held"]]
+    return f"ON: push {names(held)} to a pose" + (f"; {names(stiff)} stiff" if stiff else "")
 
 
 # --------------------------------------------------------------------------- card
@@ -598,5 +636,11 @@ def update(connected: bool) -> None:
             _seed_auto()
         dpg.set_value("bp_auto_status", auto_status_text(a))
         dpg.configure_item("bp_auto_btn", label="AUTO off" if a.on and a.state != 3 else "Start AUTO")
+    can_hold = S.link.can_hold
+    if can_hold != dpg.is_item_shown("bp_hold_row"):
+        dpg.configure_item("bp_hold_row", show=can_hold)
+    if can_hold:
+        dpg.set_value("bp_hold_status", hold_status_text(S.link.snapshot()))
+        dpg.configure_item("bp_hold_btn", label=HOLD_END if S.link.held_mask else HOLD_START)
     dpg.configure_item("bp_rec", label="Stop recording" if st.rec_state == 1 else "Record")
     dpg.configure_item("bp_log", label="Stop log" if st.log_state == 1 else "Log")

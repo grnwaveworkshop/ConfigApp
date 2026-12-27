@@ -14,6 +14,9 @@ Rows: label | state | Torque | Sweep | target slider (the joint's endpoints) | s
 table, in red: each joint's note (why it is off or faulted), joints with the same note on one line.
 - The speed slider sets the joint's speed setting (RAM, sent once the slider rests for 0.3 s);
   Save to SD keeps it, like Set zero.
+- In CanBench's gravity hold (0.10.0+, the Board rows' Hold) a joint reads "hold", its slider follows it
+  as it is pushed, and Home / 0 wait until the hold ends. With arm.hold.auto = 1 (0.12.0+) the slider, Home
+  and 0 move it: it leaves the hold for the move and goes back into it.
 - Go to Home / 0 sends one enabled joint to its home or to 0 deg (inside its endpoints): a target
   like the slider's, so the robot's speed and acceleration limits shape the move. Set zero makes
   the angle now 0 deg and doesn't move anything.
@@ -47,6 +50,7 @@ STATE_COLORS = {
     0: (130, 130, 130), 1: (230, 170, 80), 2: (150, 200, 255),
     3: (120, 220, 120), 4: (240, 90, 90), 5: (240, 90, 90),
 }
+HELD_COLOR = (200, 170, 255)       # a joint in CanBench's gravity hold
 REFRESH_S = 0.08
 
 
@@ -353,6 +357,8 @@ def go_to_target(j: dict, where: str) -> tuple[float | None, str]:
     n = j["n"]
     if not j["enabled"]:
         return None, f"J{n}: tick Torque first (Home and 0 move only joints with torque on)"
+    if j.get("pushOnly"):
+        return None, f"J{n} is in the gravity hold: push it, or end the hold first"
     want = 0.0 if where == "zero" else j.get("home")
     if want is None:
         return None, f"J{n} has no home angle"
@@ -487,7 +493,7 @@ def notes_text(joints: list[dict]) -> str:
     'J1, J2, J3: not calibrated...   ·   J8 FAULT: lifter fault...'."""
     groups: dict[str, list[int]] = {}
     for j in joints:
-        if j.get("note"):
+        if j.get("note") and not j["note"].startswith("gravity hold"):       # held is not a trouble
             text = ("FAULT: " if j["state"] == 4 else "") + j["note"]
             groups.setdefault(text, []).append(j["n"])
     return "   ·   ".join(", ".join(f"J{n}" for n in ns) + f" {text}" if len(ns) == 1 else
@@ -532,16 +538,18 @@ def update() -> None:
         n = j["n"]
         if not dpg.does_item_exist(f"jt_state_{n}"):
             continue
-        dpg.set_value(f"jt_state_{n}", j["stateName"])
-        dpg.configure_item(f"jt_state_{n}", color=STATE_COLORS.get(j["state"], (200, 200, 200)))
+        held = j["held"]
+        dpg.set_value(f"jt_state_{n}", "hold" if held else j["stateName"])
+        dpg.configure_item(f"jt_state_{n}",
+                           color=HELD_COLOR if held else STATE_COLORS.get(j["state"], (200, 200, 200)))
         dpg.set_value(f"jt_on_{n}", bool(j["enabled"]))
         usable = j["state"] in (2, 3)
         dpg.configure_item(f"jt_on_{n}", enabled=usable or j["enabled"])
         if dpg.does_item_exist(f"jt_zero_{n}"):
             dpg.configure_item(f"jt_zero_{n}", enabled=j["state"] in (2, 3))
         if dpg.does_item_exist(f"jt_gohome_{n}"):
-            dpg.configure_item(f"jt_gohome_{n}", enabled=bool(j["enabled"]))
-            dpg.configure_item(f"jt_gozero_{n}", enabled=bool(j["enabled"]))
+            dpg.configure_item(f"jt_gohome_{n}", enabled=bool(j["enabled"]) and not j["pushOnly"])
+            dpg.configure_item(f"jt_gozero_{n}", enabled=bool(j["enabled"]) and not j["pushOnly"])
             dpg.set_value(f"jt_gohome_tip_{n}", _home_tip(j))
         dpg.set_value(f"jt_pos_{n}", f"{j['pos']:7.1f}")
         if dpg.does_item_exist(f"jt_tq_{n}"):
@@ -549,9 +557,9 @@ def update() -> None:
             tc = "" if j["temp"] is None else f" / {j['temp']:.0f}"
             dpg.set_value(f"jt_tq_{n}", tq + tc)
         slider = f"jt_slider_{n}"
-        if not j["enabled"] and not dpg.is_item_active(slider):
+        if (not j["enabled"] or held) and not dpg.is_item_active(slider):
             lo, hi = S.limits.get(n, (float(j["min"]), float(j["max"])))
-            dpg.set_value(slider, min(hi, max(lo, float(j["pos"]))))   # off: follow the real joint
+            dpg.set_value(slider, min(hi, max(lo, float(j["pos"]))))   # off or held: follow the real joint
         idbox = f"jt_id_{n}"
         if dpg.does_item_exist(idbox) and n in id_keys:
             proto = S.link.param(f"joint.j{n}.protocol")       # CanBench: setid is RobStride only

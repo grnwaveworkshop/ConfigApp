@@ -387,12 +387,19 @@ class TakePlayer:
         mask = self._link.enabled_mask
         return on | {n for n in range(1, snap.get("count", 0) + 1) if mask & (1 << (n - 1))}
 
+    def _held(self, joints) -> str:
+        """Which of these CanBench's gravity hold keeps from playing ("J4, J5"); none with arm.hold.auto = 1."""
+        return ", ".join(f"J{j}" for j in joints if self._link.push_only_mask >> (j - 1) & 1)
+
     def play(self, take: Take, speed: float = 1.0) -> str:
         if self.running:
             return "already playing"
         play, notes = self.check(take, speed)
         if not play:
             raise TakeError("Turn torque on for the joints to play (Enable all), then Play")
+        held = self._held(play)
+        if held:
+            raise TakeError(f"{held} in the gravity hold: end it first, then Play")
         speed = max(0.1, min(2.0, float(speed)))
         self._stop.clear()
         with self._lock:
@@ -452,6 +459,9 @@ class TakePlayer:
                     return "the robot disconnected"
                 if link.estopped:
                     return "E-STOP"
+                held = self._held(cols)
+                if held:
+                    return f"gravity hold on {held}"
                 on = self._enabled()
                 off = [j for j in cols if j not in on]
                 return ("torque went off on " + ", ".join(f"J{n}" for n in off)) if off else ""

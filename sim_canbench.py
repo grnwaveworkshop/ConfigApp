@@ -25,7 +25,7 @@ import takeproc
 import takes
 from transport import Transport
 
-FW_INT = 902            # 0.9.2: E-STOP holds, <KL> lets go softly, motor settings locked; 0.9.0: AUTO (auto:on/off, <KJA>); 0.7.3: a board play leaves out joints with torque off
+FW_INT = 1200           # 0.12.0: arm.hold.auto (into the hold by itself after a move); 0.11.0: arm.hold.armVel (the pretend arm weighs nothing); 0.10.0: gravity hold (hold:on/off, mode 9); 0.9.2: E-STOP holds, <KL> lets go softly, motor settings locked; 0.9.0: AUTO (auto:on/off, <KJA>); 0.7.3: a board play leaves out joints with torque off
 JOINTS = 6
 
 
@@ -170,6 +170,10 @@ class _Joint:
     stall_t: float = 0.0    # park: stopped short of home since
     follow: bool = False    # the player drives it (Joints.cpp bFollow)
     follow_rate: float = 0.0
+    firm: bool = False      # arm.hold.auto: stiff until the next command (Joints.cpp bFirm)
+    still_t: float = 0.0    # arm.hold.auto: at rest at its goal since
+    target: int = 0         # the last host target (deg x10) and when
+    target_t: float = 0.0
 
 
 @dataclass
@@ -210,6 +214,7 @@ class SimCanBench(Transport):
         self._log: dict = {"state": 0, "rows": [], "joints": [], "file": "", "end": "stopped"}
         self._play: dict | None = None     # Playback.cpp: name, lanes, lead, times, end
         self._play_msg = ""                    # Playback::LastMessage(), <KJR>'s last field
+        self._guide = 0                    # the gravity hold's joints (BeginGuide, CanBench 0.10.0)
         self._auto: dict | None = None     # Auto.cpp: state, style, rest pose, fade (motion: smooth noise)
         self._auto_msg = ""                    # Auto::LastMessage(), <KJA>'s last field
         self._estop = False                # EStopLatch: holding until clear
@@ -369,6 +374,8 @@ class SimCanBench(Transport):
             return 7
         if any(self.j[k].enabled and self.j[k].follow for k in range(1, JOINTS + 1)):
             return 6
+        if self._guide_mask():
+            return 9
         return 2 if self._streaming else 1
 
     def hand_move(self, j: int, deg: float) -> None:
@@ -377,6 +384,62 @@ class SimCanBench(Transport):
             J = self.j[j]
             if not J.enabled:
                 J.pos = J.sp = J.goal = float(deg)
+            elif self._guide_mask() >> (j - 1) & 1:     # the gravity hold: it stays where it is put
+                lo, hi = self.limits(j)
+                J.pos = J.sp = J.goal = max(lo, min(hi, float(deg)))
+
+    def _guide_mask(self) -> int:
+        """Joints::GuideMask: letting go, a fault, an e-stop, a play or AUTO ends the gravity hold."""
+        for k in range(1, JOINTS + 1):
+            J = self.j[k]
+            if not J.enabled or J.phase != "run" or J.follow or self._blocked_why():
+                self._guide &= ~(1 << (k - 1))
+        return self._guide
+
+    def _auto_hold(self, now: float) -> None:
+        """arm.hold.auto (0.12.0): a joint at rest at its goal goes into the gravity hold by itself. The
+        pretend arm weighs nothing, so none is refused as too heavy."""
+        for k in range(1, JOINTS + 1):
+            J = self.j[k]
+            if not self._key_ms("arm.hold.auto", 0) or self._key_ms(f"arm.hold.j{k}Slip", 0) <= 0 or not J.enabled \
+                    or J.phase != "run" or J.follow or J.firm or self._sweeping or self._blocked_why() \
+                    or J.spv or J.sp != J.goal or self._guide >> (k - 1) & 1:
+                J.still_t = 0.0
+            elif not J.still_t:
+                J.still_t = now
+            elif now - J.still_t >= 0.4:
+                self._guide |= 1 << (k - 1)
+
+    def _hold_action(self, cmd: str) -> tuple[bool, str]:
+        """Actions.cpp hold: hold, hold:on[,MASK], hold:off, hold:toggle."""
+        on = self._guide_mask()
+        if cmd == "hold":
+            return True, f"gravity hold on, mask {on}" if on else "gravity hold off"
+        if cmd == "hold:off" or (cmd == "hold:toggle" and on):
+            self._guide = 0
+            self._firm()
+            return True, "gravity hold off: every joint holds stiff here" if on else "gravity hold is off: every joint holds stiff"
+        m = re.match(r"hold:(?:on(?:,(\w+))?|toggle)$", cmd)
+        if not m:
+            return False, "use hold:on, hold:on,MASK, hold:off, hold:toggle or hold"
+        if self._blocked_why():
+            return False, self._blocked_why()
+        want = int(m.group(1), 0) & 0x3F if m.group(1) else 0x3F
+        self._firm(want, False)
+        took = sum(1 << (k - 1) for k in range(1, JOINTS + 1) if want >> (k - 1) & 1 and self.j[k].enabled
+                   and self.j[k].phase == "run" and not self.j[k].follow and not self._sweeping
+                   and self._key_ms(f"arm.hold.j{k}Slip", 0) > 0 and self._get(k, "kp") > 0)
+        if not took:
+            return False, "no joint has torque on and a slip torque (arm.hold.jNSlip)"
+        self._guide |= took
+        self._streaming = False
+        return True, f"gravity hold on, mask {took}: push those joints to a pose"
+
+    def _firm(self, mask: int = 0x3F, on: bool = True) -> None:
+        """Joints.cpp bFirm / commanded(): Stop, hold:off, E-STOP and a fault keep joints stiff until a command."""
+        for k in range(1, JOINTS + 1):
+            if mask >> (k - 1) & 1:
+                self.j[k].firm, self.j[k].still_t = on and self.j[k].enabled, 0.0
 
     def enabled_mask(self) -> int:
         return sum(1 << (k - 1) for k in range(1, JOINTS + 1) if self.j[k].enabled)
@@ -400,6 +463,8 @@ class SimCanBench(Transport):
             return "the joints are already releasing" if self.enabled_mask() else "no joint has torque on"
         if not self._estop:
             self._estop = True
+            self._firm()
+            self._guide = 0
             for k in range(1, JOINTS + 1):             # holdAll
                 J = self.j[k]
                 if not J.enabled or J.phase.startswith("release"):
@@ -509,6 +574,7 @@ class SimCanBench(Transport):
                     J.vel *= 0.9
                     J.sp, J.goal = J.pos, J.pos
                     J.follow = False
+        self._auto_hold(now)
         self._rec_tick(now)
         self._log_tick(now)
         if not self.enabled_mask():                # card writes wait for every joint off
@@ -790,8 +856,18 @@ class SimCanBench(Transport):
             if self._blocked_why():
                 fields = []
             for k, s in enumerate(fields[:JOINTS], start=1):
-                if s.strip() == "" or not self.j[k].enabled or self.j[k].phase != "run" or self.j[k].follow:
+                J, auto = self.j[k], bool(self._key_ms("arm.hold.auto", 0))
+                held = self._guide_mask() >> (k - 1) & 1
+                if s.strip() == "" or not J.enabled or J.phase != "run" or J.follow or (held and not auto):
                     continue
+                now = time.monotonic()                 # the same target again is a keep-alive, not a command
+                repeat = J.target_t and int(s) == J.target and now - J.target_t < 0.5
+                J.target, J.target_t = int(s), now
+                if auto and repeat:
+                    took |= 0 if held else 1 << (k - 1)
+                    continue
+                self._guide &= ~(1 << (k - 1))
+                self._firm(1 << (k - 1), False)
                 lo, hi = self.limits(k)
                 self.j[k].goal = max(lo, min(hi, int(s) / 10.0))
                 took |= 1 << (k - 1)
@@ -836,10 +912,15 @@ class SimCanBench(Transport):
                     f"{'folded' if J.lim_push else 'held'} by limit.{J.lim_table}")
         if J.enabled and J.phase == "park_move":
             return _PHASE_NOTES["park_move"]
+        if J.enabled and any(J is self.j[k] and self._guide_mask() >> (k - 1) & 1 for k in range(1, JOINTS + 1)):
+            return "gravity hold: push it to a pose"
         return ("last fault: " + J.last_fault) if J.last_fault else ""
 
     def _enable(self, mask: int) -> tuple[bool, str]:
         why = []
+        self._firm(mask, False)
+        if not self._key_ms("arm.hold.auto", 0):
+            self._guide &= ~mask                   # out of the gravity hold: it holds stiff
         for k in range(1, JOINTS + 1):
             J = self.j[k]
             if mask & (1 << (k - 1)) and J.enabled and J.follow:
@@ -869,9 +950,17 @@ class SimCanBench(Transport):
                 continue
             J = self.j[k]
             J.enabled, J.goal, J.sp, J.spv, J.phase, J.eff = True, J.pos, J.pos, 0.0, "run", J.pos
+            J.firm, J.still_t, J.target_t = False, 0.0, 0.0
         return bool(self.enabled_mask() & mask), "; ".join(why)
 
     def _action(self, cmd: str) -> tuple[bool, str]:
+        if cmd == "hold" or cmd.startswith("hold:"):
+            return self._hold_action(cmd)
+        m = re.match(r"(park|home|stop|sweep)(?::(\d+))?$", cmd)
+        if m:                                  # these take joints out of the gravity hold
+            one = m.group(1) == "park" and int(m.group(2) or 0)
+            self._guide &= ~(1 << (one - 1)) if one else 0
+            self._firm(1 << (one - 1) if one else 0x3F, m.group(1) == "stop")
         m = re.match(r"(enable|disable)(?::(\d))?$", cmd)
         if m:
             mask = 0x3F if m.group(2) is None else 1 << (int(m.group(2)) - 1)

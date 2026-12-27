@@ -36,7 +36,7 @@ TELEMETRY_GROUPS: list[tuple[str, int, list[str]]] = [
 TELEMETRY_MASK_IMPLEMENTED = 0x3FF
 
 MODE_NAMES: dict[int, str] = {0: "IDLE", 1: "ENABLED", 2: "LIVE", 3: "FAULT", 4: "SWEEP", 5: "PARK", 6: "PLAY",
-                              7: "AUTO", 8: "E-STOP"}
+                              7: "AUTO", 8: "E-STOP", 9: "HOLD"}
 
 # Joint states (Joints::State), for the Joints tab
 JOINT_STATES: dict[int, tuple[str, tuple[int, int, int]]] = {
@@ -56,6 +56,7 @@ DASHBOARD = {
         3: ("FAULT - clear it to re-enable", (240, 90, 90)),
         4: ("SWEEP - the sweep test", (120, 200, 255)),
         5: ("PARK - going home, then a soft release", (230, 200, 110)),
+        9: ("HOLD - gravity hold: push the arm to a pose", (200, 170, 255)),
     },
     "panels": [
         ("Joint angle (deg)", [(f"p{j}", f"J{j}", "{:8.1f}") for j in _J]),

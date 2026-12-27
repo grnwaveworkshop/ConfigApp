@@ -8,6 +8,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.34.0] - 2026-12-27
+
+For CanBench 0.10.0's gravity hold and 0.12.0's `arm.hold.auto`. Tested against the simulated board, not yet on
+the arm.
+
+### Added
+- **Gravity hold** (Joints tab, the Board rows' **Hold**): the joints with a slip torque (`arm.hold.jNSlip`) stay
+  up, give way to a push and stay where they are put; then **Save pose as preset** or record. The button
+  starts and ends it, the line beside it says which joints give way and which hold stiff, and a refusal says
+  why. Shown when the robot has `arm.hold.maxVel`.
+- Robot mode 9 is called `hold` (it showed "?"), also on the Dashboard. A held joint reads "hold", its slider
+  follows it as it is pushed, and its Home / 0 wait until the hold ends. `/api/state` of the web bridge has
+  `held` for each joint.
+- **With `arm.hold.auto` = 1** (CanBench 0.12.0) joints go into the hold by themselves after each move, and
+  sliders, Home / 0, a PC take and the browser move them: a joint leaves the hold for the move and goes back into
+  it. **End gravity hold** keeps them stiff until the next move. `/api/state` has `autoHold`, and `pushOnly` for
+  each joint (held, and no target moves it). With 0, or on older firmware, held joints are moved by hand only.
+- `sim_canbench.py` simulates both, and says it is 0.12.0.
+
+### Safety
+- A held joint keeps no target from a slider, a PC take or the browser, from before the hold or during it:
+  when the hold ends, however it ends, the joint stays where it was pushed. A PC take doesn't start while
+  one of its joints is held, and stops when a hold takes one.
+- With `arm.hold.auto` = 1 a joint's target is dropped once the joint is held, so one pushed by hand isn't pulled
+  back. After a pause in the link the app asks which joints are held before it sends an old target again, and
+  without an answer it sends none.
+
 ## [0.33.1] - 2026-12-24
 
 ### Fixed

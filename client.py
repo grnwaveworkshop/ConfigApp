@@ -17,6 +17,7 @@ which robot this is.
 """
 from __future__ import annotations
 
+import re
 import zlib
 from collections.abc import Callable
 
@@ -388,6 +389,12 @@ class RobotClient:
             return None
         n = [int(a) if a.lstrip("-").isdigit() else 0 for a in args[:6]]
         return BoardAuto(n[0], n[1], n[2], n[3], n[4], n[5], ",".join(args[6:]).strip())
+
+    def gravity_hold(self) -> int:
+        """The `hold` action (CanBench 0.10.0+): the joints in the gravity hold, as a mask (0 = off)."""
+        ok, msg = self.run_action("hold")
+        m = re.search(r"\bmask (\d+)", msg)
+        return int(m.group(1)) if ok and m else 0
 
     def read_file(self, name: str, progress: Callable[[int, int], None] | None = None) -> bytes | None:
         """<KFR> in 96-byte chunks. None if the file doesn't exist on the card."""
