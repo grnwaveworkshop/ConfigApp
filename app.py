@@ -58,6 +58,7 @@ import dearpygui.dearpygui as dpg                                        # noqa:
 
 import compat                                                            # noqa: E402
 import events_page                                                      # noqa: E402
+import motion_page                                                      # noqa: E402
 import joints_page                                                      # noqa: E402
 import limits_page                                                      # noqa: E402
 import pad_page                                                         # noqa: E402
@@ -349,6 +350,7 @@ def _force_disconnect(status: str) -> None:
         state.dirty.clear()        # drop queued edits; they can never land now
         state.desc_pending.clear()  # a queued fetch step sees the empty list and stops
     events_page.on_disconnect()
+    motion_page.on_disconnect()
     _reset_plot_buffers()
     set_status(status)
 
@@ -603,6 +605,7 @@ def _connect(transport) -> None:
         state.desc_fetching = False
         state.desc_new = set()
     events_page.on_connect(b, fw, profiles.active.NAME)
+    motion_page.on_connect(b, fw, profiles.active.NAME)
     try:
         _read_mode()                   # left in TEST by an earlier session: say so at once
     except ProtocolError:
@@ -1529,7 +1532,14 @@ def build_layout() -> None:
             # Shown when the firmware lists rec:toggle (Orchestron 2.27.2+)
             dpg.add_button(label="Record", tag="btn_rec", width=120, show=False,
                            callback=lambda: job_action("rec:toggle"))
+            # What a take records (rec.source, Orchestron 2.50.0+)
+            dpg.add_combo(motion_page.SOURCES, tag="rec_source", width=90, show=False,
+                          callback=lambda s, a: motion_page.pick_value("rec.source", motion_page.SOURCES.index(a)))
+            with dpg.tooltip("rec_source", tag="tip_rec_source", show=False):
+                dpg.add_text("What Record records, from the next take on: the transmitter's channels, the joints'\n"
+                             "angles, or both (setting rec.source)")
             dpg.add_text("", tag="rec_text", color=(235, 90, 90))
+            dpg.add_text("", tag="play_text", color=(150, 200, 255))
             dpg.add_spacer(width=40)
             dpg.add_text("", tag="confirm_text", color=(150, 220, 150))
         dpg.add_text("Disconnected", tag="status_text", color=(200, 200, 120), wrap=0)
@@ -1615,6 +1625,10 @@ def build_layout() -> None:
 
             with dpg.tab(label="Events", tag="tab_events"):
                 events_page.build()
+
+            # Orchestron: takes and AUTO (2.50.0+), sequences.ini
+            with dpg.tab(label="Motion", tag="tab_motion"):
+                motion_page.build()
 
             # Robots with joints (CanBench, RX-80B): shown while one is connected (main loop)
             with dpg.tab(label="Joints", tag="tab_joints", show=False):
@@ -1719,7 +1733,8 @@ def tabs_shown(connected: bool, notice: str) -> dict[str, bool]:
     connected all show; with a robot this version doesn't know, none, so only Config is left."""
     full = not notice
     events = not connected or (full and profiles.shows(FEAT_EVENTS))
-    return {"tab_dash": full, "tab_actions": full, "tab_pad": events, "tab_events": events}
+    return {"tab_dash": full, "tab_actions": full, "tab_pad": events, "tab_events": events,
+            "tab_motion": not connected or (full and motion_page.shown())}
 
 
 def _pad_action(command: str, wanted=pad_page.step_wanted) -> tuple[bool, str]:
@@ -1791,6 +1806,9 @@ def main(argv: list[str] | None = None) -> int:
                      on_saved=job_refresh_actions,   # rules name the sequences the Actions tab lists
                      joint_names=joint_names, stop_now=lambda: action_now("stop"),
                      until_stop=_until_stop)
+    motion_page.init(get_bot=lambda: bot if link_is_up() else None, action=job_action,
+                     stop_now=lambda: action_now("stop"), set_value=lambda key, val: on_param_change(None, val, key),
+                     joint_names=joint_names, on_sequences=events_page.set_sequences)
     joints_page.init(LINK, bridge_text=_bridge_text)
     limits_page.init(LINK, recorder=lambda: joints_page.S.recorder)   # one take recorder for both tabs
     drive_page.init(LINK)
@@ -1879,6 +1897,12 @@ def main(argv: list[str] | None = None) -> int:
                            enabled=rec_state != 2,      # writing the CSV: wait
                            label="Stop recording" if rec_state == 1 else "Record")
         dpg.set_value("rec_text", rec_text if connected else "")
+        source = motion_page.value_of("rec.source") if connected and can_record and motion_page.S.has_takes else None
+        for tag in ("rec_source", "tip_rec_source"):
+            dpg.configure_item(tag, show=source is not None)
+        if source is not None:
+            dpg.set_value("rec_source", motion_page.SOURCES[source] if source < 3 else str(source))
+        dpg.set_value("play_text", motion_page.play_text())
         if need_actions:
             build_actions()
         if need_controls:
@@ -1943,6 +1967,7 @@ def main(argv: list[str] | None = None) -> int:
         update_plots()
 
         events_page.update()
+        motion_page.update(dpg.get_value("main_tabs") in ("tab_motion", dpg.get_alias_id("tab_motion")))
         dpg.configure_item("tab_joints", show=connected and LINK.attached)
         joints_page.update()
         pad_page.update(connected)

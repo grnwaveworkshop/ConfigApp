@@ -35,10 +35,11 @@ _ERR = CATEGORY + "E"
 FILE_ERRORS = {
     1: "this firmware has no file commands",
     3: "the robot doesn't allow that file",
-    4: "the SD card is busy (no card, MTP mode, a recording running, or CanBench: a joint has torque on)",
+    4: "the SD card is busy (no card, MTP mode, a take playing or recorded, or CanBench: a joint has torque on)",
     5: "the upload was refused (too big, or it arrived damaged)",
     6: "writing the SD card failed (the old file was kept)",
 }
+INI_MAX, INI_MAX_OLD = 131072, 32768      # an upload: Orchestron 2.50.0+ (and CanBench), and before
 RELOAD_TIMEOUT_S = 14.0 # <KL>: CanBench answers once every joint has let go (releaseMs <= 10 s, + 2 s until still)
 KI_CHANNELS = 24        # channel values in a <KI> reply; 2.36.0+ sends the buttons held after them
 
@@ -371,8 +372,42 @@ class RobotClient:
                 out.append((",".join(r[1:-1]), int(r[-1])))
         return out
 
+    def takes_and_logs(self) -> list[tuple[str, int]]:
+        """<KFT> + <KFT##> (Orchestron 2.50.0+, feature 0x200): the takes and logs on the card as (name,
+        bytes), REC/REC_003.csv, in the card's order; read_file() takes the names. Refused
+        (ProtocolError, "busy") while a take plays or is recorded. The robot forgets the list after a
+        minute without a question, so a slow link asks once more."""
+        for last in (False, True):
+            out = []
+            for i in range(int(self._file_request(f"{CATEGORY}FT", timeout=5.0)[1])):
+                tag, args = split_frame(self.proto.request(f"{CATEGORY}FT{i}"))
+                if tag != f"{CATEGORY}FT{i}" or len(args) < 2 or not args[-1].isdigit():
+                    break
+                out.append((",".join(args[:-1]), int(args[-1])))
+            else:
+                return out
+            if last:
+                raise ProtocolError(f"the list of takes ended after {len(out)}: {tag},{','.join(args)}")
+        return []
+
+    def auto_algorithms(self) -> list[tuple[int, str]]:
+        """<KJA0>, <KJA1>, ... until an error (Orchestron 2.50.0+, feature 0x80): what AUTO can do, as
+        (number, name). The number is what auto.algorithm and auto:on,N take. [] from a robot that
+        has no list (CanBench: BoardAuto.STYLES)."""
+        out: list[tuple[int, str]] = []
+        while len(out) < 256:
+            tag, args = split_frame(self.proto.request(f"{CATEGORY}JA{len(out)}"))
+            if tag != f"{CATEGORY}JA{len(out)}" or len(args) < 2 or not args[0].isdigit():
+                break
+            out.append((int(args[0]), ",".join(args[1:]).strip()))
+        return out
+
+    def ini_max(self) -> int:
+        """The largest events.ini or sequences.ini an Orchestron takes, in bytes."""
+        return INI_MAX if self.who is not None and self.who.version >= 25000 else INI_MAX_OLD
+
     def board_takes(self) -> BoardTakes | None:
-        """<KJR> (CanBench 0.7.0+): the board's recorder, player and logger. None from firmware
+        """<KJR> (CanBench 0.7.0+, Orchestron 2.50.0+): the board's recorder, player and logger. None from firmware
         without them (an error frame)."""
         tag, args = split_frame(self.proto.request(f"{CATEGORY}JR"))
         if tag != CATEGORY + "JR" or len(args) < 12:
@@ -383,7 +418,7 @@ class RobotClient:
                           ",".join(args[12:]).strip())
 
     def board_auto(self) -> BoardAuto | None:
-        """<KJA> (CanBench 0.9.0+): AUTO on the board. None from firmware without it."""
+        """<KJA> (CanBench 0.9.0+, Orchestron 2.50.0+): AUTO on the board. None from firmware without it."""
         tag, args = split_frame(self.proto.request(f"{CATEGORY}JA"))
         if tag != CATEGORY + "JA" or len(args) < 6:
             return None

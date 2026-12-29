@@ -176,6 +176,24 @@ def takes_dir(robot: str | None = None) -> Path:
     return TAKES_DIR / _word(robot or profiles.active.NAME)
 
 
+def download_path(name: str, data: bytes) -> Path:
+    """Where a card file goes: a take next to the PC's (board_REC_NNN.csv), a log in logs/. A
+    different file already there under that name is kept (the new one gets _2, _3...)."""
+    base = Path(name).name
+    folder = takes_dir()
+    if name.upper().startswith("LOG/"):
+        folder = folder / "logs"
+    else:
+        base = "board_" + base
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / base
+    n = 2
+    while path.exists() and path.read_bytes() != data:
+        path = folder / f"{Path(base).stem}_{n}{Path(base).suffix}"
+        n += 1
+    return path
+
+
 def next_take_path(folder: Path) -> Path:
     """The first free REC_NNN.csv, as Orchestron names its takes."""
     for n in range(1000):

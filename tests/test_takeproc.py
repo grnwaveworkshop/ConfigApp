@@ -278,7 +278,7 @@ class JsonTest(unittest.TestCase):
             tp.motion_from_json(json.dumps({"format": "robot-lamp-sequence", "poses": [{"j": [0] * 6}]}))
 
 
-class ProcessTest(unittest.TestCase):
+class ProcessOptionsTest(unittest.TestCase):
     def test_pose_cap_passes_through(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "REC_001.csv"

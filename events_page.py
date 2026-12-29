@@ -31,7 +31,7 @@ import dearpygui.dearpygui as dpg
 
 import eventsini as ev
 import profiles
-from profiles.identity import FEAT_EVENTS
+from profiles.identity import FEAT_AUTO, FEAT_EVENTS
 from protocol import ProtocolError
 
 MIN_FW = 23100                  # first Orchestron with <KF> <KU> <KV> <KI>
@@ -72,6 +72,7 @@ class _State:
         # From the robot, for the dropdowns
         self.sequences: list[str] = []
         self.wavs: list[str] = []
+        self.algorithms: list[tuple[int, str]] = []     # what AUTO can do (<KJA##>, 2.50.0+)
         # <KI>: link up, pad button, channels in us, named buttons held (None: before 2.36)
         self.inputs: tuple[bool, int, list[int], int | None] | None = None
         self.button_width = ev.button_width_us()   # config.ini button.deadband in us
@@ -144,6 +145,7 @@ def on_connect(bot, fw: int, profile: str) -> None:
 def on_disconnect() -> None:
     with S.lock:
         S.supported = False
+        S.algorithms = []
         S.inputs = None
         S.poll_pending = False
         S.fired.clear()
@@ -192,6 +194,7 @@ def job_load() -> None:
             seq = bot.read_file("sequences.ini", lambda d, n: _busy(f"Reading sequences.ini {d}/{n} bytes"))
             _busy("Listing WAV files ...")
             wavs = bot.wav_files()
+            algorithms = bot.auto_algorithms() if profiles.has(FEAT_AUTO) else []
         except ProtocolError as e:
             _done(f"Load failed: {e}")
             return
@@ -200,7 +203,7 @@ def job_load() -> None:
             S.doc, S.loaded, S.source, S.dirty = doc, True, "robot", data is None
             S.sequences = re.findall(r"^\s*\[sequence\.([^\]\s]+)\]", (seq or b"").decode("utf-8", "replace"),
                                      re.MULTILINE | re.IGNORECASE)
-            S.wavs = wavs
+            S.wavs, S.algorithms = wavs, algorithms
             note = _sync_from(doc.lines, rules, problems) if data is not None else \
                 "The robot has no events.ini yet - this is a new one; Save to robot writes it"
             if data is None:
@@ -208,6 +211,12 @@ def job_load() -> None:
             S.need_rebuild = True
         _done(note)
     _io_put(run)
+
+
+def set_sequences(names: list[str]) -> None:
+    """What the robot's sequences.ini has now (the Motion tab read or wrote it)."""
+    with S.lock:
+        S.sequences = list(names)
 
 
 def job_save() -> None:
@@ -353,14 +362,21 @@ def _delete(line_no: int) -> None:
 # --------------------------------------------------------------------------- #
 # Rule editor
 # --------------------------------------------------------------------------- #
-_SOURCES = ["Pad button", "Named button", "Channel (switch / stick)", "RC link", "Mode change"]
-_SOURCE_KEYS = ["pad", "named", "channel", "link", "mode"]
+_SOURCES = ["Pad button", "Named button", "Channel (switch / stick)", "RC link", "Mode change", "Motor fault"]
+_SOURCE_KEYS = ["pad", "named", "channel", "link", "mode", "motor"]
 _BUTTONS = ("pad", "named")         # sources with gestures and modifier+ prefixes (banks)
 _ACTION_ITEMS = ["(none)"] + [label for _w, label, _a in ev.ACTIONS]
+# An activity runs by itself: it can't start the motors' homing
+_ACTIVITY_ITEMS = [label for word, label, _a in ev.ACTIONS if word != "homemotors"]
 _CHANNELS = [f"ch{c}" for c in range(1, ev.MAX_CHANNEL + 1)]
 # set:'s operation (raise by / lower by: Orchestron 2.37.0+)
 _SET_OPS = {"set to": "=", "raise by": "+=", "lower by": "-="}
 _SET_OP_LABELS = {op: label for label, op in _SET_OPS.items()}
+
+
+def _fw() -> int:
+    """The connected Orchestron's version, 0 = none connected."""
+    return S.fw if S.supported else 0
 
 
 def _setting_ranges() -> dict[str, tuple[int, int]] | None:
@@ -413,17 +429,20 @@ def _action_get(tag: Callable[[str], str]) -> str | None:
                else dpg.get_value(tag("argt"))) or ""
         if kind == "wav":
             arg = re.match(r"\s*(\d*)", arg).group(1)
+        elif kind == "auto":
+            arg = arg.partition("  ")[0]        # "on,4  look around"
     return ev.join_action(word, arg)
 
 
-# A row's mode that isn't offered (mode:manual in a file for 2.47.0+): kept as it is, not turned
-# into the first of the list when the rule is opened. argc tag -> the mode
-_kept_mode: dict[str, str] = {}
+# A row's mode or AUTO algorithm that isn't offered (mode:manual in a file for 2.47.0+; auto:on,4 with
+# no robot to say what it has): kept as it is, not turned into the first of the list when the rule is
+# opened. (argc tag, kind) -> the value
+_kept: dict[tuple[str, str | None], str] = {}
 
 
 def _row_choices(tag: Callable[[str], str], kind: str | None) -> list[str]:
     choices = _arg_choices(kind)
-    kept = _kept_mode.get(tag("argc"), "") if kind == "mode" else ""
+    kept = _kept.get((tag("argc"), kind), "")
     return choices + [kept] if kept else choices
 
 
@@ -448,9 +467,10 @@ def _action_put(tag: Callable[[str], str], action: str | None, unknown: str) -> 
     word, arg = ev.split_action(action) if action else ("", "")
     kind = ev.ACTION_ARG.get(word)
     dpg.set_value(tag("act"), ev.ACTION_LABEL.get(word, unknown))
-    known = kind != "mode" or arg.lower() in _arg_choices(kind)
-    arg = arg.lower() if kind == "mode" else arg
-    _kept_mode[tag("argc")] = "" if known else arg
+    if kind in ("mode", "auto"):
+        arg = re.sub(r"\s+", "", arg.lower())
+        known = arg in [c.split()[0] for c in _arg_choices(kind)]
+        _kept[tag("argc"), kind] = "" if known else arg
     choices = _row_choices(tag, kind)
     match = next((c for c in choices if c == arg or c.split()[0] == arg), None) if arg else None
     dpg.set_value(tag("argc"), match or (choices[0] if choices else ""))
@@ -562,7 +582,7 @@ def _rule_from_editor() -> ev.Rule:
         t.exit = bool(dpg.get_value("re_exit"))
     elif src == "link":
         t.link = dpg.get_value("re_link")
-    else:
+    elif src == "mode":
         t.mode = dpg.get_value("re_mode")
     actions = [a for a in (_action_get(_row("re", i)) for i in range(ev.MAX_ACTIONS)) if a]
     if dpg.get_value("re_cycle") and actions:
@@ -623,6 +643,8 @@ def _arg_choices(kind: str | None) -> list[str]:
             return list(S.doc.presets())
         if kind == "mode":
             return ev.mode_actions(S.words)
+        if kind == "auto":
+            return ["on", "off"] + [f"on,{n}  {name}" for n, name in S.algorithms]
     return ev.ARG_CHOICES.get(kind or "", [])
 
 
@@ -672,9 +694,11 @@ def _rule_ok() -> None:
     try:
         ev.Rule.parse(rule.trigger.text(), rule.value_text())    # a cycle of one, no button name ...
         ranges = _setting_ranges()
+        if rule.trigger.source == "motor" and 0 < _fw() < ev.MOTOR_FAULT_FW:
+            raise ev.EventsError("motor.fault needs Orchestron 2.49.0")
         for a in ev.flat_actions(rule.actions):
-            # set:'s setting and range, and the modes a rule may choose, when known
-            ev.check_action(a, ranges, S.words if S.words is ev.MODES_TEST or S.supported else None)
+            # set:'s setting and range, the modes a rule may choose, and what this firmware has, when known
+            ev.check_action(a, ranges, S.words if S.words is ev.MODES_TEST or S.supported else None, _fw())
     except ev.EventsError as e:
         _set_status(f"Can't use this rule: {e}")
         dpg.set_value("re_preview", f"Can't use this rule: {e}")     # the status is behind the editor
@@ -731,6 +755,8 @@ def _build_rule_editor() -> None:
         with dpg.group(tag="re_grp_mode", show=False, horizontal=True):
             dpg.add_text("the motion mode changes to")
             dpg.add_combo(ev.MODES, tag="re_mode", width=100, default_value="idle", callback=_preview)
+        with dpg.group(tag="re_grp_motor", show=False):
+            dpg.add_text("a motor fails, in any mode (Orchestron 2.49.0+)")
 
         dpg.add_spacer(height=4)
         dpg.add_text("Only while these modifiers are held:", tag="re_mods_label", color=COL_DIM)
@@ -1178,7 +1204,9 @@ def _activity_ok() -> None:
         try:
             # set:'s value, step and range; the modes an activity may choose
             ev.check_action(dict(entries)["play"], _setting_ranges(),
-                            S.words if S.words is ev.MODES_TEST or S.supported else None)
+                            S.words if S.words is ev.MODES_TEST or S.supported else None, _fw())
+            if ev.split_action(dict(entries)["play"])[0] == "homemotors":
+                raise ev.EventsError("an activity can't run homemotors")
         except ev.EventsError as e:
             dpg.set_value("ae_err", str(e))
             return
@@ -1219,7 +1247,7 @@ def _build_activity_editor() -> None:
         dpg.add_radio_button(_ACT_KIND_LABELS, tag="ae_kind", default_value=_ACT_KIND_LABELS[0],
                              callback=_act_preview)
         with dpg.group(tag="ae_grp_action", horizontal=True):
-            dpg.add_combo(_ACTION_ITEMS[1:], tag="ae_act", width=230, default_value=ev.ACTIONS[0][1],
+            dpg.add_combo(_ACTIVITY_ITEMS, tag="ae_act", width=230, default_value=ev.ACTIONS[0][1],
                           callback=_act_preview)
             _arg_widgets(_row("ae"), _act_preview)
         with dpg.group(tag="ae_grp_playlist", show=False, horizontal=True):
@@ -1364,7 +1392,7 @@ def _rebuild_rules(doc, problems, loose, supported, loaded) -> None:
         dpg.add_table_column(label="", width_fixed=True, init_width_or_weight=230)
         section_comment = ""
         # buttons / modifiers the file doesn't define; set:'s setting and range (connected)
-        unknown = doc.rule_problems(_setting_ranges(), S.words if supported else None)
+        unknown = doc.rule_problems(_setting_ranges(), S.words if supported else None, _fw())
         for n, l in doc.rules():
             # The comment line just above a rule is shown as its heading
             prev = doc.lines[n - 2].raw.strip() if n >= 2 else ""

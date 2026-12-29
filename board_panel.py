@@ -382,24 +382,6 @@ def _picked_card() -> str:
     return S.card.get(dpg.get_value("bp_card") or "", "")
 
 
-def _download_path(name: str, data: bytes) -> Path:
-    """Where a card file goes: a take next to the PC's (board_REC_NNN.csv), a log in logs/. A
-    different file already there under that name is kept (the new one gets _2, _3...)."""
-    base = Path(name).name
-    folder = takes.takes_dir()
-    if name.upper().startswith("LOG/"):
-        folder = folder / "logs"
-    else:
-        base = "board_" + base
-    folder.mkdir(parents=True, exist_ok=True)
-    path = folder / base
-    n = 2
-    while path.exists() and path.read_bytes() != data:
-        path = folder / f"{Path(base).stem}_{n}{Path(base).suffix}"
-        n += 1
-    return path
-
-
 def _on_download(*_a) -> None:
     name = _picked_card()
     if not name:
@@ -410,7 +392,7 @@ def _on_download(*_a) -> None:
         data = S.link.read_card(name)
         if data is None:
             return f"✗ {name} is not on the card any more"
-        path = _download_path(name, data)
+        path = takes.download_path(name, data)
         path.write_bytes(data)
         if path.suffix.lower() == ".csv" and path.parent == takes.takes_dir():
             S.take_pick = path.name                    # picked in the Sequence row and the Takes row

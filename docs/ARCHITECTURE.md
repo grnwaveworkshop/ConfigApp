@@ -161,6 +161,22 @@ The firmware's `docs/UNIFIED_LINK.md` is the reference. What the app does with i
 - **events.ini**: `eventsini.MODES` / `MODES_TEST` are the two vocabularies, both always read.
   `EventsDoc.fit()` puts a file in an older robot's words when it is saved to one.
 
+## Orchestron 2.50.0
+
+- **Features** 0x80 (AUTO's list) and 0x200 (takes and logs) are asked with `profiles.has()`: False for firmware that
+  doesn't say. `profiles.shows()` is True there, for what older firmware may have too.
+- **Card**: `client.takes_and_logs()` = `<KFT>`, then `<KFT##>` each. The robot forgets the list after a minute: it is
+  asked again once. Error 4 while a take plays or is recorded. `<KFL>` lists WAV files on Orchestron, takes on CanBench.
+- **AUTO**: `client.auto_algorithms()` = `<KJA##>`; empty for CanBench. Its text may hold commas.
+- **Joint mask** in `<KJR>` and `<KJA>`: bits 0-7 S1-S8, then `seqfile.JOINTS` in order.
+- **After sequences.ini is written** `<KUR>` loads it with events.ini; a sequence that didn't load is a problem on line 0.
+- **`auto:on,4`**: the comma is the action's when only a number follows (`eventsini._split_top()`), also in `cycle()`.
+- **Joints the droid hasn't got** are left out of a sequence, and one with nothing else is refused. The app goes by
+  `joint.*.enabled` and `serial.head.enabled` (`motion_page.absent_joints()`), not by wrong ports or motor ids.
+- **`homemotors`** needs `pad.N`, a `[buttons]` button or a channel (`Rule.homing_problem()`, the firmware's
+  `MayHomeMotors()`). 2.49.0 and 2.50.0 refuse the `[buttons]` button, 2.50.1 takes it. The app doesn't warn about the
+  older two: neither has run on a board.
+
 ## Module layout
 
 | File | Responsibility |
@@ -178,6 +194,8 @@ The firmware's `docs/UNIFIED_LINK.md` is the reference. What the app does with i
 | `cli.py` | Headless REPL for scripting/smoke tests |
 | `eventsini.py` | Orchestron's `events.ini` as an editable, round-trip-safe document (no UI, no I/O): rules (incl. named-button triggers and `cycle()`), buttons, modifiers, presets, activities, and the firmware's checks |
 | `events_page.py` | The Events tab: rule / button / modifier / activity editors, Learn and Capture, live inputs and button lights, fired markers, move up/down, robot load/save |
+| `motion_page.py` | The Motion tab (Orchestron): takes and logs on the card, recorder, AUTO, `sequences.ini` as text. Its robot jobs run one at a time on a short-lived thread, so a long download doesn't hold up the others; `<KJR>` is polled twice a second (once while another tab is open, every 2 s on BLE) |
+| `seqfile.py` | Orchestron's `sequences.ini` (no UI, no I/O): `SeqFile` keeps bytes, line ends and encoding; `check()` finds what the firmware (droid-libs Sequencer 1.3 and `JointNames.cpp`) would refuse; `add_line()`, `set_key()` |
 | `joint_link.py` | `JointLink`: the connected robot's joints as plain data (`snapshot()`: also each joint's `maxVel` / `maxAcc` from the profile's `JOINT_SPEED_KEYS` / `JOINT_ACC_KEYS`), state from telemetry; targets coalesced to 25 per second on a worker thread; enable, disable, e-stop, zero, actions. The gravity hold (CanBench 0.10.0+, known by its `arm.hold.maxVel` setting): the `hold` action says which joints (`held_mask`), asked with the table; those take no targets and none is kept for them. With `arm.hold.auto` = 1 (0.12.0+, `auto_hold`) a new target does move a held joint, and its stored target goes once `<KJP>`'s answer leaves the joint out; one not sent for 0.35 s (the robot takes a repeat after 0.5 s for a command) goes out only after asking `hold` |
 | `joints_page.py` | The Joints tab: torque switch, target slider, angle, torque / temperature, Go to Home / 0 (`go_to_target`: a target inside the endpoints) and Set zero per joint; PC takes (Record, Play); commands on short-lived threads |
 | `pad.py` | The Pad's logic (0.30.0, no UI): `PadButton` (label, actions, gap), `pad.json` per robot (`load_pad` / `save_pad`), `default_pad` from the gestures in `sequences.ini`, `PadRunner` (one button's actions in a row on a thread; after `seq:`/`play:` waits for `<KJR>` playState 0, or the sequence's length without it; a new button or `stop()` ends it); presets (0.31.0): `preset_name` (`pose_` prefix), `pose_from_snapshot` (live angles from `JointLink.snapshot`), `preset_section` (a one-pose `[sequence.pose_NAME]`, held 500 ms), `add_preset_button` |
@@ -192,11 +210,11 @@ The firmware's `docs/UNIFIED_LINK.md` is the reference. What the app does with i
 | `sim_rx80b.py` | `SimRx80b`: the same for RX-80B 2.10.0 (Bob, ten joints), for `bridge.py --sim rx80b` and the tests |
 | `web/bridge.html` | The bridge's built-in test page: a slider per joint, E-STOP (also Esc) |
 | `version.py` | The app's version, the only place it is written |
-| `sim_orchestron.py` | `SimOrchestron("2.46.0")` / `("2.47.0")`: a `Transport` that answers like that firmware (settings, actions, modes and status, joint names, `events.ini` upload and its check of modes and settings, frame limits); `who=` for another format, name or feature set. Settings from `../Orchestron-unified/src/ConfigParams.def` if it is there |
+| `sim_orchestron.py` | `SimOrchestron("2.46.0")` / `("2.47.0")` / `("2.50.0")`: a `Transport` that answers like that firmware (settings, actions, modes and status, joint names, `events.ini` upload and its check of modes and settings, frame limits); `who=` for another format, name or feature set. Settings from `../Orchestron-unified/src/ConfigParams.def` if it is there |
 | `compat.py` | Words that mean the same on older and newer firmware: `mode:manual` / `mode:test`, `servo.*` / `joint.*` |
 | `envelope.py` | Coupled limits: `jointlimits.ini` parse / format, `learn()` from recorded poses, `apply()` the per-tick rule (the reference for CanBench `src/JointLimits.cpp`) |
 | `limits_page.py` | The Limits tab: record, learn, map, send / read `jointlimits.ini` |
-| `tests/` | `py -m unittest discover tests`: the events.ini model, file commands, text keys and the console text against simulated robots; `test_takeproc` (curves, smoothing, simplify, joining, the ini and JSON round trips), `test_board_takes` (record, play, sequences, the log on the simulated board), `test_board_panel` (the Board rows without a window), `test_orchestron` and `test_orchestron_app` (2.46.0 and 2.47.0, and that the other robots come up as before), `test_canbench` and `test_rx80b` (joints and the web bridge), `test_wifi` (the Wi-Fi link and late replies). The bridge tests use web port 18765, so don't run `test_canbench` twice at the same time |
+| `tests/` | `py -m unittest discover tests`: the events.ini model, file commands, text keys and the console text against simulated robots; `test_takeproc` (curves, smoothing, simplify, joining, the ini and JSON round trips), `test_board_takes` (record, play, sequences, the log on the simulated board), `test_board_panel` (the Board rows without a window), `test_seqfile` and `test_motion_page` (the Motion tab without a window), `test_orchestron` and `test_orchestron_app` (2.46.0 and 2.47.0, and that the other robots come up as before), `test_canbench` and `test_rx80b` (joints and the web bridge), `test_wifi` (the Wi-Fi link and late replies). The bridge tests use web port 18765, so don't run `test_canbench` twice at the same time |
 
 ## Config paging is fully generic
 

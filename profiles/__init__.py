@@ -80,3 +80,9 @@ def shows(feature: int) -> bool:
     doesn't say: what it has is found by asking it, as before."""
     features = getattr(active, "FEATURES", None)
     return features is None or bool(features & feature)
+
+
+def has(feature: int) -> bool:
+    """Whether the connected robot says it has a feature. For what came after <KP> could say so: older
+    firmware hasn't got it, and CanBench does its own way."""
+    return bool((getattr(active, "FEATURES", None) or 0) & feature)

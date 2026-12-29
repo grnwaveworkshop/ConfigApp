@@ -1,7 +1,8 @@
 """events.ini as an editable document (Orchestron 2.30+; activities 2.32+; named buttons,
 cycle(), stopA/B, toggleA/B, toggleaudio and rules' when=audio.NAME 2.36+; set:KEY+=N /
 set:KEY-=N and the .repeat gesture 2.37+; random sounds and music independent, audio:norandom /
-nomusic 2.38+; the mode test, and servo settings called joint. 2.47+), no UI and no I/O.
+nomusic 2.38+; the mode test, and servo settings called joint. 2.47+; motor.fault and
+homemotors 2.49+; play:, log: and auto: 2.50+), no UI and no I/O.
 
 The firmware's events.ini says what every transmitter control does: one rule per line,
 
@@ -67,7 +68,8 @@ COND_LABELS = {
 
 # (action word, label, what its argument is: None, "seq", "wav", "bank", "random" (a bank or
 #  FIRST-LAST), "mode", "audio", "audio_on" (random or music), "preset", "set" (KEY=VALUE, or
-#  KEY+=N / KEY-=N: see split_set()), "rec", "recwav")
+#  KEY+=N / KEY-=N: see split_set()), "rec", "recwav", "take" (REC_003 or last), "log",
+#  "auto" (on, on,N, off))
 # stopA / stopB, toggleA / toggleB and toggleaudio: Orchestron 2.36.0+
 ACTIONS: list[tuple[str, str, str | None]] = [
     ("seq", "Play sequence", "seq"),
@@ -93,12 +95,22 @@ ACTIONS: list[tuple[str, str, str | None]] = [
     ("home", "Home the servos", None),
     ("rec", "Recorder", "rec"),
     ("recwav", "Audio recorder", "recwav"),     # Orchestron 2.41.0+
+    ("homemotors", "Home the motors", None),    # 2.49.0+
+    ("play", "Play a recorded take", "take"),   # these three 2.50.0+
+    ("log", "Motion log", "log"),
+    ("auto", "AUTO on / off", "auto"),
 ]
+# The first firmware with an action or trigger, for what an older one refuses or reads as something else
+ACTION_FW = {"homemotors": 24900, "play": 25000, "log": 25000, "auto": 25000}
+MOTOR_FAULT_FW = 24900
+TAKE_LEN, MAX_TAKES = 15, 16     # a take's name, and different ones in the file
 ARG_HINTS = {
     "random": "a bank (2) or numbers (2001-2013)",
     "set": "setting, e.g. audio.mix.wavB",     # then set to / raise by / lower by, and the value
     "seq": "sequence name",
     "wav": "WAV number",
+    "take": "last, or a name: REC_003",
+    "auto": "on, on,NUMBER or off",
 }
 ACTION_ARG = {word: arg for word, _label, arg in ACTIONS}
 ACTION_LABEL = {word: label for word, label, _arg in ACTIONS}
@@ -112,11 +124,13 @@ ARG_CHOICES = {
     "audio_on": ["random", "music"],    # toggleaudio: that one on, or off if it is on
     "rec": ["toggle", "start", "stop"],
     "recwav": ["toggle", "start", "stop", "play"],
+    "log": ["toggle", "start", "stop"],
 }
 # Every word the firmware takes (EventRulesParse.cpp kRecNames / kRecWavNames): status too, which
 # a rule has no use for, so the menus above leave it out
 ARG_WORDS = {
     "rec": ["start", "stop", "toggle", "status"],
+    "log": ["start", "stop", "toggle", "status"],
     "recwav": ["start", "stop", "toggle", "status", "play"],
     "bank": [str(b) for b in range(0, MAX_BANK + 1)],
 }
@@ -334,7 +348,7 @@ def buttons_down(buttons: list[tuple[object, Condition]], us: list[int], width: 
 # --------------------------------------------------------------------------- #
 @dataclass
 class Trigger:
-    source: str = "pad"           # pad | named | channel | link | mode
+    source: str = "pad"           # pad | named | channel | link | mode | motor
     button: int = 1               # pad
     gesture: str = "click"        # pad, named
     mods: list[str] = field(default_factory=list)   # pad, named: modifier prefixes ("shift+pad.1")
@@ -353,6 +367,8 @@ class Trigger:
             return self.cond.text() + (".exit" if self.exit else "")
         if self.source == "link":
             return f"link.{self.link}"
+        if self.source == "motor":
+            return "motor.fault"
         return f"mode.{self.mode}"
 
     def describe(self, words: list[str] | None = None) -> str:
@@ -366,6 +382,8 @@ class Trigger:
             return (("leaves " if self.exit else "") + self.cond.describe())
         if self.source == "link":
             return "RC link lost" if self.link == "lost" else "RC link back"
+        if self.source == "motor":
+            return "a motor has a fault"
         return f"mode changes to {mode_word(self.mode, words)}"
 
     @staticmethod
@@ -374,6 +392,8 @@ class Trigger:
         low = k.lower()
         if low in ("link.lost", "link.up"):
             return Trigger("link", link=low[5:])
+        if low == "motor.fault":                 # a [buttons] button may be called motor: not its gesture
+            return Trigger("motor")
         if low.startswith("mode."):
             if low[5:] not in ALL_MODES:
                 raise EventsError(f"mode must be one of {', '.join(ALL_MODES)}: {k}")
@@ -475,6 +495,24 @@ def check_set(arg: str, settings: dict[str, tuple[int, int]] | None = None) -> N
         raise EventsError(f"set:{key}{op}N steps by 1-{hi - lo} ({key} is {lo}-{hi}), not {v}")
 
 
+# auto:'s value: on, on,N (algorithm N until AUTO ends), off or status
+_AUTO = re.compile(r"(on|off|status)|on\s*,\s*\+?(\d+)", re.IGNORECASE)
+
+
+def auto_number(arg: str) -> int:
+    """'on,4' -> 4; 0 for on, off and status."""
+    m = _AUTO.fullmatch(arg.strip())
+    return int(m.group(2)) if m and m.group(2) else 0
+
+
+def _check_auto(arg: str) -> None:
+    m = _AUTO.fullmatch(arg.strip())
+    if not m and not re.match(r"on\s*,", arg, re.IGNORECASE):
+        raise EventsError(f"auto is on, on,NUMBER, off or status: {arg}")
+    if not m or (m.group(2) and not 1 <= int(m.group(2)) <= 255):
+        raise EventsError(f"auto:on,N needs an algorithm's number, 1-255: {arg}")
+
+
 def _check_mode(word: str, words: list[str] | None) -> None:
     """mode:WORD as an action in the file. words: the connected firmware's (MODES, MODES_TEST); None =
     not known, then manual passes (up to 2.46.0 takes it)."""
@@ -488,14 +526,18 @@ def _check_mode(word: str, words: list[str] | None) -> None:
 
 
 def check_action(text: str, settings: dict[str, tuple[int, int]] | None = None,
-                 words: list[str] | None = None) -> None:
+                 words: list[str] | None = None, fw: int = 0) -> None:
     """Raise EventsError for one action the firmware refuses by its word or a value it can check
     without the SD card: an unknown word, random: / next: (the old forms), a value on a word that
     takes none, no value after ':', a bank outside 0-10, a mode or sound mode it doesn't know,
     toggleaudio:manual, a set: that isn't KEY=VALUE / KEY+=N / KEY-=N (check_set()). Sequence,
     preset and WAV names are the robot's to check; settings (the robot's {key: (min, max)}, when
-    it's known) checks set:'s setting and range too, and words (its modes) mode:."""
+    it's known) checks set:'s setting and range too, words (its modes) mode:, and fw (its version,
+    0 = not known) whether it has the action at all."""
     t = text.strip()
+    since = ACTION_FW.get(split_action(t)[0], 0)
+    if 0 < fw < since:
+        raise EventsError(f"{split_action(t)[0]} needs Orchestron {since // 10000}.{since // 100 % 100}.{since % 100}: {t}")
     if ":" not in t:
         return                      # a word that takes no value, or a bare NAME (seq:NAME)
     word, arg = split_action(t)
@@ -519,10 +561,15 @@ def check_action(text: str, settings: dict[str, tuple[int, int]] | None = None,
         raise EventsError(f"{word} is {_one_of(ARG_WORDS[kind])}: {arg}")
     elif kind == "set":
         check_set(arg, settings)
+    elif kind == "auto":
+        _check_auto(arg)
+    elif kind == "take" and len(arg) > TAKE_LEN:
+        raise EventsError(f"a take's name is at most {TAKE_LEN} characters: {arg}")
 
 
 def _split_top(text: str) -> list[str]:
-    """Split on the commas outside brackets, each part trimmed (empty ones too)."""
+    """Split on the commas outside brackets, each part trimmed (empty ones too). The comma in auto:on,4
+    is the action's: with only a number after it."""
     parts, depth, start = [], 0, 0
     for i, c in enumerate(text):
         if c == "(":
@@ -533,7 +580,13 @@ def _split_top(text: str) -> list[str]:
             parts.append(text[start:i].strip())
             start = i + 1
     parts.append(text[start:].strip())
-    return parts
+    out: list[str] = []
+    for part in parts:
+        if out and re.fullmatch(r"[0-9]+", part) and re.fullmatch(r"auto\s*:\s*on", out[-1], re.IGNORECASE):
+            out[-1] += "," + part
+        else:
+            out.append(part)
+    return out
 
 
 def split_actions(text: str) -> list[str]:
@@ -612,6 +665,15 @@ def describe_action(text: str) -> str:
         return f"Random WAV {what} ({word[-1]})"
     if word in ("nextA", "nextB"):
         return f"Next WAV in bank {arg} ({word[-1]})"
+    if word == "play":
+        return "Play the last recording" if arg.lower() == "last" else f"Play take {arg}"
+    if word == "log" and arg.lower() in ARG_CHOICES["log"]:
+        return {"toggle": "Start or stop the motion log", "start": "Start the motion log",
+                "stop": "Stop the motion log"}[arg.lower()]
+    if word == "auto" and arg.lower() != "status":
+        n = auto_number(arg)
+        return f"AUTO on, with algorithm {n}" if n else \
+            "AUTO off, back to CONTROL" if arg.lower() == "off" else "AUTO on"
     label = ACTION_LABEL.get(word, word)
     return f"{label} {arg}".strip()
 
@@ -693,13 +755,23 @@ class Rule:
         return ", ".join(when_words(self.when_mods, self.when_modes, self.when_audio, words))
 
     def is_state_rule(self) -> bool:
-        """mode:, audio:, preset: and set:KEY=VALUE rules also apply at power-up and link-up
+        """mode:, auto:, audio:, preset: and set:KEY=VALUE rules also apply at power-up and link-up
         (toggleaudio: and set:KEY+=N / -=N don't: they change the sound mode or the setting from
         what it is); a cycle line never does (re-applying it would step it)."""
         if any(is_cycle(a) for a in self.actions):
             return False
-        return any(split_action(a)[0] in ("mode", "audio", "preset", "set") and not is_relative_set(a)
+        return any(split_action(a)[0] in ("mode", "auto", "audio", "preset", "set") and not is_relative_set(a)
                    for a in self.actions)
+
+    def homing_problem(self) -> str:
+        """Why the firmware refuses homemotors on this line, "" if it doesn't: homing moves motors, so
+        only a press or a switch may start it, never where a switch sits at power-up (a state rule).
+        2.49.0 and 2.50.0 refuse a [buttons] button too, 2.50.1 takes it; neither has run on a board."""
+        if not any(split_action(a)[0] == "homemotors" for a in flat_actions(self.actions)):
+            return ""
+        if self.trigger.source not in ("pad", "named", "channel") or self.is_state_rule():
+            return "homemotors needs a button or a switch, on a line without mode:, auto:, audio:, preset: or set:"
+        return ""
 
     @staticmethod
     def parse(key: str, value: str) -> "Rule":
@@ -718,7 +790,10 @@ class Rule:
         for a in items or actions:
             check_action(a)
         mods, modes, audio = parse_when(when)
-        return Rule(Trigger.parse(key), actions, mods, modes, audio, comment)
+        rule = Rule(Trigger.parse(key), actions, mods, modes, audio, comment)
+        if why := rule.homing_problem():
+            raise EventsError(why)
+        return rule
 
 
 # --------------------------------------------------------------------------- #
@@ -883,17 +958,19 @@ class EventsDoc:
         return err
 
     def rule_problems(self, settings: dict[str, tuple[int, int]] | None = None,
-                      words: list[str] | None = None) -> dict[int, str]:
+                      words: list[str] | None = None, fw: int = 0) -> dict[int, str]:
         """{line: problem} for the [events] rules that name a button or modifier the file
         doesn't define (or whose line the firmware refuses), as the firmware reports them.
         settings (the robot's {key: (min, max)}, when it's known): also a set: whose setting,
         value or step the firmware refuses (check_set()). words (the robot's modes, when known):
-        also a mode it doesn't have, or can't be sent to from the file. What fit() can put
+        also a mode it doesn't have, or can't be sent to from the file. fw (its version, when known):
+        also an action or trigger it is too old for. What fit() can put
         right when the file is saved to the robot isn't a problem."""
         checked = self._check_named()[0]
         known = {s: {l.key.lower() for n, l in self.entries(s) if not checked[n][1]}
                  for s in ("modifiers", "buttons")}
         out = {}
+        too_many = self._too_many_takes()
         for n, l in self.rules():
             if l.rule is None:
                 continue
@@ -905,13 +982,35 @@ class EventsDoc:
                 out[n] = f"unknown modifier (define it in [modifiers]): {missing[0]}"
             elif words is MODES and "autonomous" in l.rule.when_modes + ([t.mode] if t.source == "mode" else []):
                 out[n] = "AUTONOMOUS needs Orchestron 2.47.0"
-            elif settings is not None or words is not None:
+            elif t.source == "motor" and 0 < fw < MOTOR_FAULT_FW:
+                out[n] = "motor.fault needs Orchestron 2.49.0"
+            elif n in too_many:
+                out[n] = f"too many different takes in the file (at most {MAX_TAKES})"
+            elif settings is not None or words is not None or fw:
                 for a in flat_actions(l.rule.actions):
                     try:
-                        check_action(a, settings, words)
+                        check_action(a, settings, words, fw)
                     except EventsError as e:
                         out[n] = str(e)
                         break
+        return out
+
+    def _too_many_takes(self) -> set[int]:
+        """The lines whose play:NAME is past the 16 different names the firmware keeps."""
+        names, out = set(), set()
+        for n, l in enumerate(self.lines, 1):
+            if l.rule is not None:
+                actions = flat_actions(l.rule.actions)
+            elif l.section.startswith("activity.") and l.key.lower() == "play":
+                actions = [strip_comment(l.value)[0]]
+            else:
+                continue
+            for word, arg in map(split_action, actions):
+                if word == "play" and arg.lower() not in names:
+                    names.add(arg.lower())
+                    if len(names) > MAX_TAKES:
+                        names.discard(arg.lower())
+                        out.add(n)
         return out
 
     # -- firmware versions ---------------------------------------------------- #

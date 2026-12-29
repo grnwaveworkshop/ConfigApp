@@ -69,12 +69,14 @@ class AppTest(unittest.TestCase):
 
 
 class TabsTest(AppTest):
-    ALL = ["tab_dash", "tab_actions", "tab_pad", "tab_events"]
+    ALL = ["tab_dash", "tab_actions", "tab_pad", "tab_events", "tab_motion"]
 
     def test_2_tabs(self) -> None:
         self.assertEqual(self.tabs(), self.ALL)                     # nothing connected
         for sim, want in ((SimOrchestron("2.46.0"), self.ALL), (SimOrchestron("2.47.0"), self.ALL),
-                          (SimCanBench(), [*self.ALL, "joints"]),
+                          (SimOrchestron("2.50.0"), self.ALL),          # no Joints tab: no <KJ> joints
+                          (SimCanBench(), [*self.ALL[:4], "joints"]),   # takes and AUTO on its Joints tab
+                          (SimOrchestron("2.50.0", who="1,Orchestron,T4CON,641,8"), [*self.ALL[:2], "tab_motion"]),
                           (SimOrchestron("2.47.0", who="1,Orchestron,T4CON,125,8"), self.ALL[:2]),
                           (SimOrchestron("2.47.0", who=TOO_NEW), []),
                           (SimOrchestron("2.47.0", who="1,Walker,B,511,8"), [])):

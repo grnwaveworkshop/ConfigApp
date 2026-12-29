@@ -13,8 +13,8 @@ from dataclasses import dataclass
 LINK_FORMAT = 1         # the newest link format this app knows; a higher one: settings pages only
 NEW_KIND_FIELDS = 6
 
-# Feature bits (LinkFormat.hpp kFeat*): what the build answers, so which tabs work. 0x100 and up
-# are reserved for what CanBench has (joints, takes, limits, wheels, e-stop, outside computer)
+# Feature bits (LinkFormat.hpp kFeat*): what the build answers, so which tabs work. 0x100 and 0x400
+# up are reserved for what CanBench has (joints, limits, wheels, e-stop, outside computer)
 FEAT_AUDIO = 0x01           # <KFL>
 FEAT_EVENTS = 0x02          # events.ini: the Events and Pad tabs
 FEAT_SEQUENCES = 0x04
@@ -22,6 +22,8 @@ FEAT_RC_RECORD = 0x08       # rec:, telemetry 0x40
 FEAT_WAV_RECORD = 0x10
 FEAT_TEXTS = 0x20           # <KX>
 FEAT_STATUS = 0x40          # telemetry 0x40000
+FEAT_AUTO = 0x80            # 2.50.0: <KJA>, <KJA##> (the algorithms), auto:
+FEAT_TAKES = 0x200          # 2.50.0: <KFT>, <KJR>, play:, log:, and takes and logs with <KFR>
 
 # Frames to the robot, characters between < and >: a longer one is ignored without a reply
 FRAME_MAX = 127             # format 1

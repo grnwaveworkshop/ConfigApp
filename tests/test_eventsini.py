@@ -9,12 +9,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import unittest  # noqa: E402
 
+import eventsini as ev  # noqa: E402
+import profiles  # noqa: E402
+from client import RobotClient  # noqa: E402
 from eventsini import (GESTURES, NEW_FILE, Condition, EventsDoc, EventsError, Rule,  # noqa: E402
                        Trigger, button_width_us, buttons_down, check_action, check_set, cycle_items,
                        describe_action, flat_actions, format_cycle, format_pick, format_when,
                        is_relative_set, join_action, join_set, learn_channel, name_error, parse_pick,
                        parse_when, split_action, split_actions, split_set, suggest_condition,
                        when_words)
+from sim_orchestron import SimOrchestron  # noqa: E402
 
 # The firmware's example (Orchestron docs/examples/events.ini), shortened
 EXAMPLE = """; events.ini - example
@@ -812,9 +816,134 @@ def test_repeat_gesture():
 
 
 def load_tests(loader, tests, pattern):
-    """Every test_ function above (plain asserts; no third-party test runner needed)."""
-    return unittest.TestSuite(unittest.FunctionTestCase(fn) for name, fn in sorted(globals().items())
-                              if name.startswith("test_") and callable(fn))
+    """Every test_ function above (plain asserts; no third-party test runner needed), and the classes."""
+    tests.addTests(unittest.FunctionTestCase(fn) for name, fn in sorted(globals().items())
+                   if name.startswith("test_") and callable(fn))
+    return tests
+
+
+class NewIn250Test(unittest.TestCase):
+    """play:, log:, auto: (2.50.0), motor.fault and homemotors (2.49.0)."""
+    FILE = """[buttons]\r
+motor = ch20 high\r
+\r
+[events]\r
+pad.1            = play:REC_003          ; a wave\r
+pad.2            = play:3, auto:on,4, log:start\r
+pad.3            = play:last\r
+pad.4            = log:toggle, log:stop\r
+pad.5            = cycle(auto:on,2, auto:on , 3, auto:off)\r
+pad.6            = auto:on, home\r
+pad.7            = auto:status\r
+motor.fault      = wavA:1013, when=mode.idle\r
+Motor.Fault      = stopseq\r
+motor.long       = stop\r
+pad.1.long       = homemotors\r
+ch14 high        = homemotors, wavA:1001\r
+pad.8            = cycle(homemotors, mode:control)\r
+\r
+[activity.now]\r
+play = play:REC_004\r
+every = 60s\r
+"""
+
+    def test_a_file_with_all_of_them(self) -> None:
+        doc = ev.EventsDoc(self.FILE)
+        self.assertEqual([l.error for _n, l in doc.rules() if l.error], [])
+        self.assertEqual(doc.text(), self.FILE)
+        self.assertEqual(doc.rule_problems(fw=25000), {})
+        rules = [l.rule for _n, l in doc.rules()]
+        self.assertEqual([", ".join(ev.describe_action(a) for a in r.actions) for r in rules], [
+            "Play take REC_003", "Play take 3, AUTO on, with algorithm 4, Start the motion log",
+            "Play the last recording", "Start or stop the motion log, Stop the motion log",
+            "Each time: the next of AUTO on, with algorithm 2, AUTO on, with algorithm 3, AUTO off, back to CONTROL",
+            "AUTO on, Home the servos", "AUTO on / off status", "Play WAV (player A) 1013", "Stop sequences",
+            "Stop everything", "Home the motors", "Home the motors, Play WAV (player A) 1001",
+            "Each time: the next of Home the motors, Set the motion mode control"])
+        self.assertEqual([r.trigger.describe() for r in rules[7:10]],
+                         ["a motor has a fault", "a motor has a fault", "motor button long"])
+        self.assertEqual(doc.activities()["now"].describe(), "Play take REC_004, every 60s")
+        # Written again from the parts, as the editor does, it reads the same
+        for n, line in doc.rules():
+            before = (line.rule.trigger, line.rule.value_text())
+            doc.set_rule(n, line.rule)
+            again = doc.rule_at(n).rule
+            self.assertEqual((again.trigger, again.value_text()), before)
+
+    def test_the_picker_keeps_homemotors(self) -> None:
+        """0.34.0 took it for a sequence and wrote seq:homemotors back, which homes nothing."""
+        for text, parts, back in (("homemotors", ("homemotors", ""), "homemotors"),
+                                  ("HomeMotors", ("homemotors", ""), "homemotors"),
+                                  ("seq:homemotors", ("seq", "homemotors"), "seq:homemotors")):
+            self.assertEqual(ev.split_action(text), parts)
+            self.assertEqual(ev.join_action(*parts), back)
+        self.assertEqual(ev.describe_action("homemotors"), "Home the motors")
+
+    def test_the_comma_in_auto_on(self) -> None:
+        for text, want in (("auto:on,4", ["auto:on,4"]), ("auto:on, 4 , home", ["auto:on,4", "home"]),
+                           ("auto:on,wave", ["auto:on", "wave"]), ("AUTO: ON,12", ["AUTO: ON,12"]),
+                           ("auto:off,4", ["auto:off", "4"]), ("seq:a,4", ["seq:a", "4"])):
+            self.assertEqual(ev.split_actions(text), want)
+
+    def test_refused(self) -> None:
+        for text in ("play:" + "x" * 16, "log:play", "auto:4", "auto:on,0", "auto:on,256", "auto:on,x", "auto:off,2",
+                     "play:", "homemotors:1"):
+            with self.subTest(text), self.assertRaises(ev.EventsError):
+                ev.check_action(text)
+        for key, value in (("link.lost", "homemotors"), ("mode.idle", "homemotors"), ("motor.fault", "homemotors"),
+                           ("ch13 low", "mode:idle, homemotors"), ("ch13 low", "auto:on, homemotors"),
+                           ("motor", "mode:idle, homemotors"), ("shift+motor.fault", "stop"), ("motor.lost", "stop")):
+            with self.subTest(key=key, value=value), self.assertRaises(ev.EventsError):
+                ev.Rule.parse(key, value)
+
+    def test_homemotors_on_a_named_button(self) -> None:
+        """2.50.1 takes it, with any gesture and with a modifier; the robot and the app agree."""
+        good = ["motor = homemotors", "motor.long = homemotors", "shift+Motor.double = homemotors, wavA:1001",
+                "motor.release = cycle(homemotors, mode:control)"]
+        text = ("[buttons]\r\nmotor = ch20 high\r\n[modifiers]\r\nshift = ch21 high\r\n[events]\r\n"
+                + "".join(g + "\r\n" for g in good))
+        doc = ev.EventsDoc(text)
+        self.assertEqual([l.error for _n, l in doc.rules()], [""] * len(good))
+        self.assertEqual((doc.rule_problems(fw=25000), doc.text()), ({}, text))
+        lost = ev.EventsDoc("[events]\nmotor = homemotors\n")      # no such button in the file
+        self.assertEqual(list(lost.rule_problems()), [2])
+        bot = RobotClient(SimOrchestron("2.50.0"))
+        bot.open()
+        self.addCleanup(bot.close)
+        bot.refresh_params()
+        self.addCleanup(setattr, profiles, "active", profiles.base)
+        bot.write_file("events.ini", text.encode())
+        self.assertEqual(bot.events_report(reload=True), (len(good), []))
+
+    def test_auto_is_a_state_rule(self) -> None:
+        self.assertTrue(ev.Rule.parse("ch13 high", "auto:on,4").is_state_rule())
+        self.assertFalse(ev.Rule.parse("ch13 high", "play:last, log:start").is_state_rule())
+
+    def test_older_firmware(self) -> None:
+        doc = ev.EventsDoc(self.FILE)
+        old, middle = doc.rule_problems(fw=24700), doc.rule_problems(fw=24900)
+        self.assertEqual(len(old), 12)                       # all but motor.long, a button called motor
+        self.assertEqual(len(middle), 7)                     # it has motor.fault and homemotors
+        self.assertEqual(old[5], "play needs Orchestron 2.50.0: play:REC_003")
+        self.assertEqual(old[12], "motor.fault needs Orchestron 2.49.0")
+
+    def test_sixteen_takes(self) -> None:
+        text = "[events]\n" + "".join(f"pad.1 = play:REC_{n:03d}\n" for n in range(17)) + "pad.2 = play:rec_000\n"
+        self.assertEqual(list(ev.EventsDoc(text).rule_problems()), [18])
+
+    def test_the_robot_refuses_what_the_app_does(self) -> None:
+        bot = RobotClient(SimOrchestron("2.50.0"))
+        bot.open()
+        self.addCleanup(bot.close)
+        bot.refresh_params()
+        self.addCleanup(setattr, profiles, "active", profiles.base)
+        bad = ["pad.1 = play:" + "x" * 16, "pad.1 = log:play", "pad.1 = auto:4", "pad.1 = auto:on,0",
+               "link.lost = homemotors", "motor.fault = homemotors", "ch13 low = mode:idle, homemotors",
+               "motor = mode:idle, homemotors"]            # a [buttons] button, but it would run at power-up
+        body = "".join(b + "\r\n" for b in bad)
+        bot.write_file("events.ini", (self.FILE.replace("[events]\r\n", "[events]\r\n" + body)).encode())
+        rules, problems = bot.events_report(reload=True)
+        self.assertEqual(([n for n, _t in problems], rules), (list(range(5, 5 + len(bad))), 13))
 
 
 if __name__ == "__main__":

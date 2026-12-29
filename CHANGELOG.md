@@ -8,6 +8,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.35.0] - 2026-12-29
+
+For Orchestron 2.50.0 (and 2.49.0's motors). Tested against the simulated board only: 2.50.0 has not run on a
+board yet. 2.46.0, 2.47.0 and CanBench work as before.
+
+### Added
+- **Motion tab** (Orchestron, or nothing connected). What it shows goes by what the robot says it has in `<KP>`:
+  - **Takes and logs on the card** (feature 0x200): the list (`<KFT>`), by itself on the first look and after each
+    new take or log; **Play** (`play:NAME`) and **Save** to the PC (`takes/<robot>/board_REC_NNN.csv`, logs in
+    `takes/<robot>/logs/`), so the card stays in the droid. Record, Play last, Log, and what records and plays now.
+  - **AUTO** (feature 0x80): the algorithms are the robot's own list (`<KJA##>`), so a new one shows up without
+    a new app; size and pace, start and stop. CanBench has no such list and keeps its row on the Joints tab.
+  - **Sequences**: `sequences.ini` as text, from the robot or a file, with what the firmware would refuse and why,
+    and buttons to add a step (a joint, a sound, a sequence, a take) or set `curve` and `end`. Knows the joint names
+    (`headYaw`, `topRing`, `visor`..., a servo's own name), `curve =` and `take NAME`. What you don't edit comes
+    back byte for byte. Orchestron 2.31.0+.
+- **Beside Record** (2.50.0+): what a take records (`rec.source`: channels, joints or both), and the name and time of
+  the take that plays.
+- **Events tab**: the actions `play:NAME` / `play:last`, `log:start|stop|toggle`, `auto:on`, `auto:on,N`, `auto:off`
+  (2.50.0) and `homemotors` (2.49.0), and the trigger `motor.fault` (2.49.0). A rule the connected firmware is too old
+  for is marked. `homemotors` is refused where the firmware refuses it: only `pad.N`, a named button (firmware
+  2.50.1) or a channel, on a line without `mode:`, `auto:`, `audio:`, `preset:` or `set:`, and never in an activity.
+- `sim_orchestron.py` simulates 2.50.0, with a fifth AUTO algorithm no firmware has.
+
+### Changed
+- `homemotors` opens in the rule editor as homing the motors. 0.34.0 and older took it for a sequence of that name,
+  and wrote it back as `seq:homemotors` when the rule was edited.
+- `sequences.ini` and `events.ini` may be 128 KB on Orchestron 2.50.0+ (32 KB before). A bigger one isn't sent.
+
 ## [0.34.0] - 2026-12-27
 
 For CanBench 0.10.0's gravity hold and 0.12.0's `arm.hold.auto`. Tested against the simulated board, not yet on

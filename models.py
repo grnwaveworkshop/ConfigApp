@@ -184,13 +184,13 @@ class BoardAuto:
 
 @dataclass
 class BoardTakes:
-    """<KJR> (CanBench 0.7.0+): the board's recorder, player and logger."""
+    """<KJR> (CanBench 0.7.0+, Orchestron 2.50.0+): the board's recorder, player and logger."""
     rec_state: int          # 0 idle, 1 recording, 2 waiting for every joint off to write, 3 writing
     rec_frames: int
     rec_ms: int
     rec_file: str           # the last take written, "REC/REC_005.csv", "" = none since power-up
-    play_state: int         # 0 idle, 1 loading, 2 lead-in, 3 playing
-    play_name: str          # "REC_005.csv" or a sequence's name, "" = idle
+    play_state: int         # 0 idle, 1 loading (CanBench), 2 lead-in, 3 playing
+    play_name: str          # "REC_005.csv" (Orchestron: "REC_005") or a sequence's name, "" = idle
     play_ms: int
     play_dur_ms: int
     play_mask: int
